@@ -349,10 +349,13 @@ pub trait ArrayChildren {
 
 impl<T: AsRef<[ArrayRef]>> ArrayChildren for T {
     fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
-        let array = self.as_ref()[index].clone();
-        assert_eq!(array.len(), len);
-        assert_eq!(array.dtype(), dtype);
-        Ok(array)
+        let array = self
+            .as_ref()
+            .get(index)
+            .ok_or_else(|| vortex_err!("Array child index {index} is out of bounds"))?;
+        vortex_ensure_eq!(array.len(), len, "Array child {index} length mismatch");
+        vortex_ensure_eq!(array.dtype(), dtype, "Array child {index} dtype mismatch");
+        Ok(array.clone())
     }
 
     fn len(&self) -> usize {
