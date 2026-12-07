@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::gt;
 use vortex_expr::lit;
+use vortex_expr::lt;
 use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_mask::Mask;
@@ -109,6 +110,33 @@ fn zoned_pruning_plan_with_new_zones_proves_them_again() -> VortexResult<()> {
     );
     assert_eq!(rebuilt_proof.get(&falsifier, &SESSION)?, Some(updated));
     assert_eq!(proof.get(&falsifier, &SESSION)?, Some(original));
+    Ok(())
+}
+
+/// A predicate that reads only a statistic the zone table does not store is not rewritten into a
+/// pruning plan, so the table is never read.
+#[test]
+fn zoned_predicate_skips_a_zone_table_without_its_statistic() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+    let (max, zones_dtype) = max_zones_dtype(&dtype)?;
+    let source = ZonedPlan::new(
+        placeholder(dtype.clone(), 5),
+        placeholder(zones_dtype, 2),
+        3,
+        vec![max].into(),
+    )
+    .into_plan();
+    let falsifier = lt(root(), lit(5_i32))
+        .bind(&dtype)?
+        .falsify(&SESSION)?
+        .ok_or_else(|| vortex_err!("filter has no falsifier"))?;
+
+    let optimized = optimize(EvalPlan::try_new(falsifier, source)?.into_plan(), &SESSION)?;
+
+    insta::assert_snapshot!(optimized.display_tree(), @"
+    root: vortex.plan.eval(bool?, rows=5) expr=(stat($, vortex.min()) >= 5i32)
+      child: vortex.plan.synthetic(i32, rows=5)
+    ");
     Ok(())
 }
 

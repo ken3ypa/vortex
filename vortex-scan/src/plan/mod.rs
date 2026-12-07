@@ -48,6 +48,7 @@ pub use builtins::ShareData;
 pub use builtins::SharePlan;
 pub use builtins::Take;
 pub use builtins::TakePlan;
+pub use builtins::ZoneTable;
 pub use builtins::Zoned;
 pub use builtins::ZonedData;
 pub use builtins::ZonedPlan;

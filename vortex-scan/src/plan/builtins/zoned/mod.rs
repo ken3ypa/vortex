@@ -16,6 +16,8 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferMut;
@@ -25,6 +27,9 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
+use vortex_expr::get_item;
+use vortex_expr::or;
+use vortex_expr::root;
 use vortex_expr::stats::stat_fn::StatFn;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
@@ -40,7 +45,10 @@ use crate::execution::operators::WholeSource;
 use crate::execution::pipeline::Chain;
 use crate::execution::pipeline::Compiler;
 use crate::execution::zone_map::ZoneMap;
+use crate::execution::zone_map::stores_stat_of;
 use crate::plan::Eval;
+use crate::plan::EvalPlan;
+use crate::plan::PackPlan;
 use crate::plan::Plan;
 use crate::plan::PlanId;
 use crate::plan::PlanParts;
@@ -51,7 +59,6 @@ use crate::plan::optimizer::PlanParentReduceRule;
 use crate::plan::optimizer::PlanReduceRule;
 
 const DATA: usize = 0;
-const ZONES: usize = 1;
 
 #[derive(Clone, Debug)]
 struct ZonedPruningState {
@@ -138,20 +145,51 @@ impl fmt::Debug for PrunedZones {
     }
 }
 
-/// Zoned-plan-specific data.
+/// One zone table of a [`Zoned`] plan: the number of rows each of its zones summarises and the
+/// aggregate functions whose results it stores.
 #[derive(Clone, Debug)]
-pub struct ZonedData {
+pub struct ZoneTable {
     zone_len: u64,
     /// The aggregate functions whose results the zone table stores, in field order.
     aggregate_fns: Arc<[AggregateFnRef]>,
+}
+
+impl ZoneTable {
+    /// Describes a table of zones of `zone_len` rows each, whose fields hold the results of
+    /// `aggregate_fns`.
+    pub fn new(zone_len: u64, aggregate_fns: Arc<[AggregateFnRef]>) -> Self {
+        Self {
+            zone_len,
+            aggregate_fns,
+        }
+    }
+
+    /// Returns the number of rows each zone summarises.
+    pub fn zone_len(&self) -> u64 {
+        self.zone_len
+    }
+
+    /// Returns the aggregate functions whose results the zone table stores.
+    pub fn aggregate_fns(&self) -> &Arc<[AggregateFnRef]> {
+        &self.aggregate_fns
+    }
+}
+
+/// Zoned-plan-specific data.
+#[derive(Clone, Debug)]
+pub struct ZonedData {
+    /// The zone tables in slot order: table `i` is slot `i + 1`. A pruning plan has one.
+    zone_tables: Arc<[ZoneTable]>,
     pruning: Option<ZonedPruningState>,
 }
 
 /// Reads data alongside the zone statistics summarising it.
 ///
-/// Its zone table stores aggregate states supplied by the source adapter. An expression containing abstract statistic functions can rewrite it into a
-/// pruning plan whose data slot is absent, retaining only the zone-statistics child; a plan that
-/// reads the data is optimized to its data child alone. Its slots are always `[data, zones]`.
+/// Each of its zone tables stores aggregate states supplied by the source adapter, for zones of
+/// its own length. An expression containing abstract statistic functions rewrites it into one
+/// pruning plan for each zone table that stores a statistic the expression reads. A pruning plan
+/// has no data slot and retains only that zone table. A plan that reads the data is optimized to
+/// its data child alone. Its slots are `[data, zones...]`, one for each zone table.
 #[derive(Clone, Debug)]
 pub struct Zoned;
 
@@ -159,13 +197,13 @@ pub struct Zoned;
 pub type ZonedPlan = Plan<Zoned>;
 
 impl ZonedPlan {
-    /// Pairs data and statistics slots with their zone length and aggregate functions.
+    /// Pairs a data slot and one statistics slot for each of `zone_tables` with the description
+    /// of each zone table.
     pub fn from_slots(
         dtype: DType,
         row_count: u64,
         slots: PlanSlots,
-        zone_len: u64,
-        aggregate_fns: Arc<[AggregateFnRef]>,
+        zone_tables: Arc<[ZoneTable]>,
     ) -> Self {
         PlanParts {
             vtable: Zoned,
@@ -173,8 +211,7 @@ impl ZonedPlan {
             row_count,
             slots,
             data: ZonedData {
-                zone_len,
-                aggregate_fns,
+                zone_tables,
                 pruning: None,
             },
         }
@@ -195,19 +232,13 @@ impl ZonedPlan {
             dtype,
             row_count,
             [data, zones].into(),
-            zone_len,
-            aggregate_fns,
+            [ZoneTable::new(zone_len, aggregate_fns)].into(),
         )
     }
 
-    /// Returns the number of rows each zone summarises.
-    pub fn zone_len(&self) -> u64 {
-        self.data().zone_len
-    }
-
-    /// Returns the aggregate functions whose results the zone table stores.
-    pub fn aggregate_fns(&self) -> &Arc<[AggregateFnRef]> {
-        &self.data().aggregate_fns
+    /// Returns the zone tables in slot order. A pruning plan has one.
+    pub fn zone_tables(&self) -> &[ZoneTable] {
+        &self.data().zone_tables
     }
 
     /// Returns the dtype of the column the zones summarise, when this is a pruning plan.
@@ -231,9 +262,9 @@ impl ZonedPlan {
         self.slot(DATA)
     }
 
-    /// Returns the plan producing the zone statistics.
-    pub fn zones_plan(&self) -> VortexResult<PlanRef> {
-        self.slot_required(ZONES)
+    /// Returns the plan producing the statistics of zone table `table`.
+    pub fn zones_plan(&self, table: usize) -> VortexResult<PlanRef> {
+        self.slot_required(table + 1)
     }
 
     /// Returns whether this plan represents a zone-backed pruning proof.
@@ -246,26 +277,37 @@ impl ZonedPlan {
         self.data().pruning.as_ref().map(|state| &state.expression)
     }
 
-    fn with_pruning(&self, expression: BoundExpression) -> VortexResult<Option<Self>> {
-        if self.data().zone_len == 0 || self.is_pruning() {
-            return Ok(None);
+    /// The pruning plan that proves `expression` over zone table `table` of this data plan, or
+    /// `None` if that table proves nothing: its zones have no rows, or it stores no statistic
+    /// that `expression` reads, so it is never read.
+    fn with_pruning(&self, table: usize, expression: &BoundExpression) -> Option<Self> {
+        let zone_table = &self.data().zone_tables[table];
+        if zone_table.zone_len == 0 {
+            return None;
         }
-        let mut data = self.data().clone();
-        data.pruning = Some(ZonedPruningState {
-            expression: expression.clone(),
-            column_dtype: self.dtype().clone(),
-            pruned_zones: Arc::new(PrunedZones::new(&expression)),
-        });
-        Ok(Some(
+        // A table whose statistics fail to bind is kept, so that it fails where it is evaluated.
+        if !stores_stat_of(self.dtype(), &zone_table.aggregate_fns, expression).unwrap_or(true) {
+            return None;
+        }
+        Some(
             PlanParts {
                 vtable: Zoned,
                 dtype: expression.dtype().clone(),
                 row_count: self.row_count(),
-                slots: [None, self.slots()[ZONES].clone()].into_iter().collect(),
-                data,
+                slots: [None, self.slots()[table + 1].clone()]
+                    .into_iter()
+                    .collect(),
+                data: ZonedData {
+                    zone_tables: [zone_table.clone()].into(),
+                    pruning: Some(ZonedPruningState {
+                        expression: expression.clone(),
+                        column_dtype: self.dtype().clone(),
+                        pruned_zones: Arc::new(PrunedZones::new(expression)),
+                    }),
+                },
             }
             .into_typed(),
-        ))
+        )
     }
 }
 
@@ -294,8 +336,8 @@ impl PlanVTable for Zoned {
         slots: &PlanSlots,
         data: &mut Self::PlanData,
     ) -> VortexResult<()> {
-        slots.check_len("Zoned", ZONES + 1)?;
-        if slots[ZONES].is_none() {
+        slots.check_len("Zoned", 1 + data.zone_tables.len())?;
+        if slots.iter().skip(1).any(Option::is_none) {
             vortex_bail!("Zoned plan has no zones child");
         }
         if plan.is_pruning() {
@@ -316,11 +358,11 @@ impl PlanVTable for Zoned {
         Ok(())
     }
 
-    fn slot_name(_plan: &Plan<Self>, slot: usize) -> Cow<'_, str> {
+    fn slot_name(plan: &Plan<Self>, slot: usize) -> Cow<'_, str> {
         match slot {
             DATA => Cow::Borrowed("data"),
-            ZONES => Cow::Borrowed("zones"),
-            _ => Cow::Owned(format!("slot[{slot}]")),
+            _ if plan.zone_tables().len() == 1 => Cow::Borrowed("zones"),
+            _ => Cow::Owned(format!("zones_{}", slot - 1)),
         }
     }
 
@@ -350,7 +392,7 @@ impl PlanVTable for Zoned {
                 plan, &rows, mask, &pruned,
             )?))));
         }
-        let zones = plan.zones_plan()?;
+        let zones = plan.zones_plan(0)?;
         let count = usize::try_from(zones.row_count())?;
         let Some(chain) = compiler.compile(&zones, 0..zones.row_count(), &Mask::new_true(count))?
         else {
@@ -363,6 +405,14 @@ impl PlanVTable for Zoned {
             expand_zones(&zoned, &rows, &mask, &pruned)
         });
         Ok(Some(compiler.join_with(vec![chain], |_| UNBOUNDED, source)))
+    }
+}
+
+/// The zone table of a pruning `plan`.
+fn pruning_table(plan: &ZonedPlan) -> VortexResult<&ZoneTable> {
+    match plan.zone_tables() {
+        [zone_table] if plan.is_pruning() => Ok(zone_table),
+        _ => vortex_bail!("Zone pruning needs a pruning plan"),
     }
 }
 
@@ -381,11 +431,12 @@ fn prune_zones(plan: &ZonedPlan, session: &VortexSession, table: ArrayRef) -> Vo
     else {
         vortex_bail!("Zone pruning needs a pruning plan");
     };
+    let zone_table = pruning_table(plan)?;
     let zone_map = ZoneMap::try_new(
         column_dtype.clone(),
         table,
-        Arc::clone(plan.aggregate_fns()),
-        plan.zone_len(),
+        Arc::clone(zone_table.aggregate_fns()),
+        zone_table.zone_len(),
         plan.row_count(),
     )?;
     pruned_zones(plan)?.init(zone_map, expression, session)
@@ -401,7 +452,7 @@ fn expand_zones(
     mask: &Mask,
     pruned: &Mask,
 ) -> VortexResult<ArrayRef> {
-    let zone_len = plan.zone_len();
+    let zone_len = pruning_table(plan)?.zone_len();
     let start_zone = usize::try_from(rows.start / zone_len)?;
     let end_zone = usize::try_from(rows.end.div_ceil(zone_len))?;
     vortex_ensure!(
@@ -438,7 +489,10 @@ fn expand_zones(
     array.filter(mask.clone())
 }
 
-/// Rewrites an abstract statistic expression over a zoned plan into its pruning state.
+/// Rewrites an abstract statistic expression over a zoned plan into a pruning plan for each zone
+/// table that stores a statistic the expression reads. A row is pruned if any of them prunes it.
+///
+/// If no zone table does, the expression stays as it is.
 #[derive(Debug)]
 pub(crate) struct ExpressionZonedRule;
 
@@ -452,13 +506,33 @@ impl PlanParentReduceRule<Zoned> for ExpressionZonedRule {
         _child_idx: usize,
         _session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
-        if !is_zone_pruning(parent)? {
+        if child.is_pruning() || !is_zone_pruning(parent)? {
             return Ok(None);
         }
-        Ok(child
-            .with_pruning(parent.expression().clone())?
-            .map(Plan::into_plan))
+        let pruning = (0..child.zone_tables().len())
+            .filter_map(|table| child.with_pruning(table, parent.expression()))
+            .map(Plan::into_plan)
+            .collect();
+        any_of(pruning, parent.dtype(), parent.row_count())
     }
+}
+
+/// A plan that is true on the rows where any of `plans` is, each a boolean plan of `dtype` over
+/// `row_count` rows. Returns `None` if there are no plans.
+fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResult<Option<PlanRef>> {
+    if plans.len() <= 1 {
+        return Ok(plans.pop());
+    }
+    let names: Vec<_> = (0..plans.len()).map(|idx| idx.to_string()).collect();
+    let fields = StructFields::from_iter(names.iter().map(|name| (name.as_str(), dtype.clone())));
+    let any = names
+        .iter()
+        .map(|name| get_item(name.as_str(), root()))
+        .reduce(or)
+        .vortex_expect("there are several plans")
+        .bind(&DType::Struct(fields.clone(), Nullability::NonNullable))?;
+    let pack = PackPlan::try_new(fields, Nullability::NonNullable, row_count, plans, None)?;
+    Ok(Some(EvalPlan::try_new(any, pack.into_plan())?.into_plan()))
 }
 
 /// Checks whether `expression` contains a [`StatFn`] node and whether any `root()` appears

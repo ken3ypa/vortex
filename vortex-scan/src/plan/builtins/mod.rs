@@ -45,6 +45,7 @@ pub(crate) use take::ExpressionTakeRule;
 pub use take::Take;
 pub use take::TakePlan;
 pub(crate) use zoned::ExpressionZonedRule;
+pub use zoned::ZoneTable;
 pub use zoned::Zoned;
 pub use zoned::ZonedData;
 pub(crate) use zoned::ZonedDataRule;

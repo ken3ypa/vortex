@@ -24,7 +24,6 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
@@ -48,6 +47,7 @@ use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
+use vortex_expr::stats::bind::binds_any_stat;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -159,9 +159,31 @@ impl ZoneMap {
 
     /// Rewrite the stats references in `predicate` into expressions over the stats table.
     pub fn lower_stats(&self, predicate: BoundExpression) -> VortexResult<BoundExpression> {
-        let binder = ZoneMapStatsBinder { zone_map: self };
+        let binder = ZoneMapStatsBinder {
+            column_dtype: &self.column_dtype,
+            table_dtype: self.array.dtype(),
+            aggregate_fns: &self.aggregate_fns,
+        };
         bind_stats(predicate, &binder)
     }
+}
+
+/// Whether a zone table that stores `aggregate_fns` for a column of `column_dtype` stores a
+/// statistic that `predicate` reads, where `predicate` is a pruning predicate over that column.
+///
+/// A zone table that stores none proves nothing about `predicate`, so it need not be read. Only
+/// the schema of the table decides this.
+pub(crate) fn stores_stat_of(
+    column_dtype: &DType,
+    aggregate_fns: &[AggregateFnRef],
+    predicate: &BoundExpression,
+) -> VortexResult<bool> {
+    let binder = ZoneMapStatsBinder {
+        column_dtype,
+        table_dtype: &aggregate_stats_table_dtype(column_dtype, aggregate_fns),
+        aggregate_fns,
+    };
+    binds_any_stat(predicate, &binder)
 }
 
 /// This is equivalent to `fill_null(false)?.execute::<Mask>(ctx)`.
@@ -191,8 +213,17 @@ fn null_as_false_mask(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<M
     })
 }
 
+/// Binds the statistics that a pruning predicate reads to the fields of a zone table.
+///
+/// The binding depends only on the schema of the zone table, so it also tells whether a table
+/// stores any statistic a predicate reads before the table is read.
 struct ZoneMapStatsBinder<'a> {
-    zone_map: &'a ZoneMap,
+    /// The dtype of the column the zone table describes.
+    column_dtype: &'a DType,
+    /// The dtype of the zone table.
+    table_dtype: &'a DType,
+    /// The aggregate functions the zone table stores, in field order.
+    aggregate_fns: &'a [AggregateFnRef],
 }
 
 impl StatBinder for ZoneMapStatsBinder<'_> {
@@ -207,17 +238,16 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
         }
         vortex_ensure_eq!(
             input.dtype(),
-            &self.zone_map.column_dtype,
+            self.column_dtype,
             "Stats predicate root dtype does not match zone-map column dtype"
         );
 
-        if let Some(stat_expr) = self.zone_map.aggregate_field_expr(aggregate_fn) {
+        if let Some(stat_expr) = self.aggregate_field_expr(aggregate_fn) {
             return Ok(Some(self.bind_target(stat_expr)?));
         }
 
         if aggregate_fn.is::<AllNull>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NullCount)
                 .map(|null_count| self.bind_target(eq(null_count, row_count_expr())))
                 .transpose();
@@ -225,7 +255,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if aggregate_fn.is::<AllNonNull>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NullCount)
                 .map(|null_count| self.bind_target(eq(null_count, lit(0u64))))
                 .transpose();
@@ -233,7 +262,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if aggregate_fn.is::<AllNan>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NaNCount)
                 .map(|nan_count| self.bind_target(eq(nan_count, row_count_expr())))
                 .transpose();
@@ -241,7 +269,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if aggregate_fn.is::<AllNonNan>() {
             return self
-                .zone_map
                 .stat_field_expr(Stat::NaNCount)
                 .map(|nan_count| self.bind_target(eq(nan_count, lit(0u64))))
                 .transpose();
@@ -249,7 +276,6 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         if let Some(stat) = Stat::from_aggregate_fn(aggregate_fn) {
             return self
-                .zone_map
                 .stat_field_expr(stat)
                 .map(|expr| self.bind_target(expr))
                 .transpose();
@@ -261,14 +287,19 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
 impl ZoneMapStatsBinder<'_> {
     fn bind_target(&self, expr: Expression) -> VortexResult<BoundExpression> {
-        expr.bind(self.zone_map.array.dtype())
+        expr.bind(self.table_dtype)
     }
-}
 
-impl ZoneMap {
+    /// Whether the zone table has a field of `name`.
+    fn has_field(&self, name: &str) -> bool {
+        self.table_dtype
+            .as_struct_fields_opt()
+            .is_some_and(|fields| fields.find(name).is_some())
+    }
+
     fn aggregate_field_expr(&self, requested: &AggregateFnRef) -> Option<Expression> {
         let field_name = requested.to_string();
-        if self.array.unmasked_field_by_name_opt(&field_name).is_some() {
+        if self.has_field(&field_name) {
             return Some(aggregate_result_expr(
                 requested,
                 get_item(field_name, root()),
@@ -278,7 +309,7 @@ impl ZoneMap {
         let mut approximate = None;
         for stored in self.aggregate_fns.iter() {
             let field_name = stored.to_string();
-            if self.array.unmasked_field_by_name_opt(&field_name).is_none() {
+            if !self.has_field(&field_name) {
                 continue;
             }
 
@@ -297,7 +328,7 @@ impl ZoneMap {
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        stat_aggregate_fn(stat).and_then(|aggregate_fn| self.aggregate_field_expr(&aggregate_fn))
+        self.aggregate_field_expr(&stat_aggregate_fn(stat)?)
     }
 }
 

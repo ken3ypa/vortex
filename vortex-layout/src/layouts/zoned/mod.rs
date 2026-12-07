@@ -43,7 +43,6 @@ pub(crate) use schema::default_bounded_stat_max_bytes;
 pub use spec::ZoneMapSpec;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -66,6 +65,7 @@ use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
+use crate::plan::physical::ZoneTable;
 use crate::plan::physical::ZonedPlan;
 use crate::segments::SegmentSource;
 
@@ -163,28 +163,34 @@ impl VTable for Zoned {
         )
     }
 
-    /// Unoptimized, the plan reads only its data; the optimizer rewrites a statistics predicate
-    /// over it into a pruning plan. Without zones or statistics it plans the data child directly.
+    /// Plans the data with the table of every zone map a plan can prune with.
     ///
-    /// The plan prunes with the first zone map and ignores the others, which only prunes less.
+    /// Unoptimized, the plan reads only its data; the optimizer rewrites a statistics predicate
+    /// over it into pruning plans. Without zones or statistics it plans the data child directly.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
-        let zone_map = layout
-            .zone_maps
-            .first()
-            .vortex_expect("a zoned layout has a zone map");
-        if !zone_map.is_readable() {
-            let data = layout
-                .slot(0)?
-                .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?;
-            return data.new_plan();
+        // The table of zone map `i` is child `i + 1`.
+        let mut children = vec![0];
+        let mut zone_tables = Vec::new();
+        for (idx, zone_map) in layout.zone_maps.iter().enumerate() {
+            if zone_map.is_readable() {
+                children.push(idx + 1);
+                zone_tables.push(ZoneTable::new(
+                    u64::try_from(zone_map.zone_len())?,
+                    Arc::clone(zone_map.aggregate_fns()),
+                ));
+            }
         }
-        let slots = slots_from_layout_slots(&layout.to_layout(), [0, 1]);
+        if zone_tables.is_empty() {
+            return layout
+                .slot(0)?
+                .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?
+                .new_plan();
+        }
         Ok(ZonedPlan::from_slots(
             layout.dtype().clone(),
             layout.row_count(),
-            slots,
-            u64::try_from(zone_map.zone_len())?,
-            Arc::clone(zone_map.aggregate_fns()),
+            slots_from_layout_slots(&layout.to_layout(), children),
+            zone_tables.into(),
         )
         .into_plan())
     }
@@ -205,8 +211,8 @@ impl ZonedLayout {
     /// Create a zoned layout from a data child and its zone maps, each a zone-map child, its zone
     /// length, and the aggregate functions it stores.
     ///
-    /// A reader prunes with every zone map. A plan prunes with the first only, and a layout
-    /// with several cannot be serialized yet.
+    /// Readers and plans prune with every zone map. A layout with several cannot be serialized
+    /// yet.
     pub(crate) fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,
