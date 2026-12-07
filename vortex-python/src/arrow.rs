@@ -178,24 +178,24 @@ pub(crate) fn array_data_with_field_from_pyarrow(
     let array_capsule = tuple.get_item(1)?;
     let array_capsule = array_capsule.cast::<PyCapsule>()?;
 
-    let schema_ptr = unsafe {
-        schema_capsule
-            .pointer_checked(Some(SCHEMA_NAME))?
-            .cast::<FFI_ArrowSchema>()
-            .as_ref()
-    };
+    let schema_ptr = schema_capsule
+        .pointer_checked(Some(SCHEMA_NAME))?
+        .cast::<FFI_ArrowSchema>();
+    // SAFETY: The schema capsule owns a live ArrowSchema and remains bound during the import.
+    let field = Field::try_from(unsafe { schema_ptr.as_ref() }).map_err(to_py_err)?;
+    let data_type = field.data_type().clone();
+
     let array_ptr = array_capsule
         .pointer_checked(Some(ARRAY_NAME))?
         .cast::<FFI_ArrowArray>()
         .as_ptr();
+    // SAFETY: The array capsule holds an owned ArrowArray that __arrow_c_array__ transfers
+    // to the consumer. from_raw moves it out and clears the capsule's original.
+    let array = unsafe { FFI_ArrowArray::from_raw(array_ptr) };
 
-    let field = Field::try_from(schema_ptr).map_err(to_py_err)?;
-    // SAFETY: The array and field's data type come from the same PyArrow export.
-    let data = unsafe {
-        let array = FFI_ArrowArray::from_raw(array_ptr);
-        ffi::from_ffi_and_data_type(array, field.data_type().clone())
-    }
-    .map_err(to_py_err)?;
+    // SAFETY: The Arrow export supplies buffers matching the data type in the paired schema.
+    let data = unsafe { ffi::from_ffi_and_data_type(array, data_type) }.map_err(to_py_err)?;
+
     Ok((data, field))
 }
 
