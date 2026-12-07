@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! The extension dtype vtable for UUIDs.
+//!
+//! Legacy files used non-nullable byte lists of width 16. The read callbacks
+//! convert them to today's fixed-size binary storage before exposing them.
 
 use std::sync::Arc;
 
@@ -122,10 +125,9 @@ fn upgrade_legacy_array(array: ArrayRef, session: &VortexSession) -> VortexResul
         .execute::<PrimitiveArray>(&mut ctx)?;
     let bytes = elements.buffer_handle().try_to_host_sync()?;
 
-    Ok(
-        FixedSizeBinaryArray::try_new(bytes, UUID_WIDTH, list.validity()?, list.len())?
-            .into_array(),
-    )
+    let storage = FixedSizeBinaryArray::try_new(bytes, UUID_WIDTH, list.validity()?, list.len())?;
+
+    Ok(storage.into_array())
 }
 
 /// Converts list-valued UUIDs embedded in constants and statistics.

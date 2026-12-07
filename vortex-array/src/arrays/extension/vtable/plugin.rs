@@ -81,6 +81,7 @@ impl ArrayPlugin for Extension {
                 let Some(legacy) = ext_dtype.legacy_storage() else {
                     return Err(error);
                 };
+
                 let stored = children.get(0, &legacy.dtype, len).map_err(|_| error)?;
                 (legacy.upgrade_array)(stored, session)?
             }

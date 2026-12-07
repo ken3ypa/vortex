@@ -125,6 +125,7 @@ impl ScalarFnVTable for ParseUuid {
         let byte_len = len
             .checked_mul(UUID_BYTE_LEN)
             .ok_or_else(|| vortex_err!("UUID storage length overflows for {len} rows"))?;
+
         let mut bytes = ByteBufferMut::with_capacity_aligned_in(
             byte_len,
             FixedSizeBinaryArray::required_alignment(UUID_WIDTH),

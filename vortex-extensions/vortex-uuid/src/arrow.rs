@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Arrow plugin impls for the UUID extension type.
+//! Converts UUIDs between Vortex and the canonical Arrow extension.
 //!
 //! Vortex and the canonical Arrow UUID extension both store UUIDs as `FixedSizeBinary(16)`.
 
@@ -41,7 +41,7 @@ use crate::UuidMetadata;
 use crate::vtable::UUID_WIDTH;
 
 /// The number of bytes in an Arrow `FixedSizeBinary` UUID value.
-const UUID_BYTE_LEN: i32 = 16;
+const ARROW_UUID_WIDTH: i32 = UUID_WIDTH as i32;
 
 /// The cached Id of Arrow's canonical `arrow.uuid` extension type.
 static ARROW_UUID: CachedId = CachedId::new(ArrowUuid::NAME);
@@ -63,7 +63,7 @@ impl ArrowExtVTable for Uuid {
     ) -> VortexResult<Option<Field>> {
         let mut field = Field::new(
             name,
-            DataType::FixedSizeBinary(UUID_BYTE_LEN),
+            DataType::FixedSizeBinary(ARROW_UUID_WIDTH),
             ext_dtype.storage_dtype().is_nullable(),
         );
         field
@@ -84,7 +84,7 @@ impl ArrowExtVTable for Uuid {
         let storage = array.storage_array().clone();
         let field = Field::new(
             target.name(),
-            DataType::FixedSizeBinary(UUID_BYTE_LEN),
+            DataType::FixedSizeBinary(ARROW_UUID_WIDTH),
             storage.dtype().is_nullable(),
         );
         let exported = storage.execute_arrow_with_options(Some(&field), options, ctx)?;
@@ -112,8 +112,11 @@ impl ArrowExtVTable for Uuid {
         _session: &ArrowSession,
     ) -> VortexResult<ArrowImport> {
         vortex_ensure!(
-            matches!(array.data_type(), DataType::FixedSizeBinary(UUID_BYTE_LEN)),
-            "Arrow UUID storage must be FixedSizeBinary({UUID_BYTE_LEN}), got {}",
+            matches!(
+                array.data_type(),
+                DataType::FixedSizeBinary(ARROW_UUID_WIDTH)
+            ),
+            "Arrow UUID storage must be FixedSizeBinary({ARROW_UUID_WIDTH}), got {}",
             array.data_type()
         );
 
@@ -179,6 +182,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::vtable::UUID_BYTE_LEN;
 
     #[track_caller]
     fn check_dictionary_round_trip(nullable: bool) -> VortexResult<()> {
@@ -334,9 +338,9 @@ mod tests {
         let child = Arc::new(Field::new("item", DataType::UInt8, false));
         let storage = FixedSizeListArray::try_new(
             child,
-            UUID_BYTE_LEN,
+            ARROW_UUID_WIDTH,
             Arc::new(UInt8Array::from_iter_values(
-                bytes.into_iter().chain([0; 16]),
+                bytes.into_iter().chain([0; UUID_BYTE_LEN]),
             )),
             Some(NullBuffer::from(vec![true, false])),
         )?;

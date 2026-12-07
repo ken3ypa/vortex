@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Exports Vortex UUIDs to DuckDB's signed 128-bit representation.
+//!
+//! Flipping the high bit makes DuckDB's signed comparison agree with UUID byte order.
+
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::ExtensionArray;
 use vortex::array::arrays::FixedSizeBinaryArray;
@@ -50,14 +54,14 @@ impl ColumnExporter for UuidExporter {
         vector: &mut VectorRef,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        let src = &self.bytes[offset * UUID_BYTE_LEN..(offset + len) * UUID_BYTE_LEN];
-        let dest = unsafe { vector.as_slice_mut::<i128>(len) };
+        let (uuids, _) = self.bytes.as_chunks::<UUID_BYTE_LEN>();
+        let uuids = &uuids[offset..][..len];
+        // SAFETY: The export dispatcher provides a DuckDB UUID vector with room for `len` rows.
+        let output = unsafe { vector.as_slice_mut::<i128>(len) };
 
-        for (chunk, out) in src.as_chunks::<UUID_BYTE_LEN>().0.iter().zip(dest) {
-            let mut be_bytes = [0u8; UUID_BYTE_LEN];
-            be_bytes.copy_from_slice(chunk);
-            let be = u128::from_be_bytes(be_bytes);
-            *out = (be ^ (1u128 << 127)) as i128;
+        for (&uuid, row) in uuids.iter().zip(output) {
+            let bits = u128::from_be_bytes(uuid);
+            *row = (bits ^ (1u128 << 127)) as i128;
         }
 
         Ok(())

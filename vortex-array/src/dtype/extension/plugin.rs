@@ -29,8 +29,8 @@ pub trait ExtDTypePlugin: 'static + Send + Sync + Debug {
     /// Reconstructs an extension dtype from serialized metadata and its stored storage dtype.
     ///
     /// The blanket implementation for [`ExtVTable`] reconstructs and validates the metadata, then
-    /// checks the declared storage against `storage_dtype`. An exact match to an explicitly
-    /// supported historical representation also decodes to the current storage dtype.
+    /// checks that `storage_dtype` matches the declaration or a supported historical dtype,
+    /// including nested nullability. The result always uses the current storage dtype.
     ///
     /// # Errors
     ///

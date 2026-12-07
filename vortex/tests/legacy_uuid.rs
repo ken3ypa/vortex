@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Verifies that files written with list-backed UUIDs can be read and rewritten.
+
 #![cfg(feature = "files")]
 
 #[cfg(test)]
@@ -41,7 +43,11 @@ mod tests {
         assert_eq!(file.dtype().as_extension().storage_dtype(), &storage_dtype);
 
         let expected_storage = FixedSizeBinaryArray::from_option_iter(
-            [Some(*b"0123456789abcdef"), None, Some(*b"fedcba9876543210")],
+            [
+                Some(*b"0123456789abcdef"), // First row in the legacy file.
+                None,                       // The legacy null row.
+                Some(*b"fedcba9876543210"), // Last row in the legacy file.
+            ],
             16,
         );
         let dtype =

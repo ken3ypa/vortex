@@ -612,7 +612,8 @@ fn edition_filter(session: &VortexSession, kind: ComponentKind) -> HashSet<Id> {
 
 /// Validate edition-gated dtypes nested in the file schema.
 fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResult<()> {
-    let allowed = edition_filter(session, ComponentKind::DType);
+    let allowed_dtype_ids = edition_filter(session, ComponentKind::DType);
+
     // Even a constant may carry this dtype without using the FixedSizeBinary array encoding.
     let allow_fixed_size_binary = session
         .enabled_component_ids(ComponentKind::Array)
@@ -666,7 +667,7 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
         }
     }
 
-    validate(dtype, &allowed, allow_fixed_size_binary)
+    validate(dtype, &allowed_dtype_ids, allow_fixed_size_binary)
 }
 
 /// The context every layout in the file is interned through.

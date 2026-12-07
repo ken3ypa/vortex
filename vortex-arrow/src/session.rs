@@ -992,20 +992,20 @@ impl ArrowSession {
         };
         let imported = self.from_arrow_array_canonical(storage, field)?;
 
-        match self.ext_dtype_to_wrap(field, imported.dtype())? {
-            Some(ext_dtype) => {
-                let storage = if imported.dtype() != ext_dtype.storage_dtype()
-                    && let Some(legacy) = ext_dtype.legacy_storage()
-                    && imported.dtype() == &legacy.dtype
-                {
-                    (legacy.upgrade_array)(imported, &VortexSession::empty())?
-                } else {
-                    imported
-                };
-                Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
-            }
-            None => Ok(imported),
-        }
+        let Some(ext_dtype) = self.ext_dtype_to_wrap(field, imported.dtype())? else {
+            return Ok(imported);
+        };
+
+        let storage = if imported.dtype() != ext_dtype.storage_dtype()
+            && let Some(legacy) = ext_dtype.legacy_storage()
+            && imported.dtype() == &legacy.dtype
+        {
+            (legacy.upgrade_array)(imported, &VortexSession::empty())?
+        } else {
+            imported
+        };
+
+        Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
     }
 
     /// Probe registered importers, checking imported dtypes and all returned array lengths.

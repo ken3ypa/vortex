@@ -258,14 +258,15 @@ impl ScalarValue {
         dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Option<Self>> {
-        // Extension scalars are stored as their storage values, including in statistics.
         if let DType::Extension(ext) = dtype {
+            // The wire value has no extension wrapper, including when stored in statistics.
             return match Self::from_proto(value, ext.storage_dtype(), session) {
                 Ok(value) => Ok(value),
                 Err(error) => {
                     let Some(legacy) = ext.legacy_storage() else {
                         return Err(error);
                     };
+
                     Self::from_proto(value, &legacy.dtype, session)
                         .map_err(|_| error)?
                         .map(legacy.upgrade_scalar)

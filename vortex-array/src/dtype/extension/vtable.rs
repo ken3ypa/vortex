@@ -16,11 +16,16 @@ use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
 use crate::scalar::ScalarValue;
 
-/// A historical storage representation accepted only when reading serialized data.
+/// A historical storage representation accepted on import but not used for new values.
+///
+/// Both converters **must** preserve the logical values. Array conversion must also preserve
+/// the number of rows and their validity.
 pub struct LegacyExtStorage {
     /// The exact historical storage dtype, with the extension's top-level nullability.
     pub dtype: DType,
     /// Converts a decoded historical storage array to the current storage dtype.
+    ///
+    /// Arrow imports pass an empty session because their storage is already decoded.
     pub upgrade_array: fn(ArrayRef, &VortexSession) -> VortexResult<ArrayRef>,
     /// Converts a decoded non-null historical storage value to the current representation.
     pub upgrade_scalar: fn(ScalarValue) -> VortexResult<ScalarValue>,
@@ -90,7 +95,7 @@ pub trait ExtVTable: 'static + Sized + Send + Sync + Clone + Debug + Eq + Hash {
     /// Implementations may panic on invalid metadata.
     fn storage_dtype(metadata: &Self::Metadata) -> DType;
 
-    /// An alternative storage representation to decode at the wire boundary.
+    /// An alternative storage representation accepted when reading files or importing Arrow.
     ///
     /// The current and historical storage must have distinguishable wire representations
     /// whenever their payloads would decode to different values. In-memory construction and
