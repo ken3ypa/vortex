@@ -7,15 +7,31 @@
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "zstd")]
+    use rstest::rstest;
     use vortex::VortexSessionDefault;
+    #[cfg(feature = "zstd")]
+    use vortex::array::ArrayRef;
+    #[cfg(feature = "zstd")]
+    use vortex::array::ExecutionCtx;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ExtensionArray;
     use vortex::array::arrays::FixedSizeBinaryArray;
+    #[cfg(feature = "zstd")]
+    use vortex::array::arrays::FixedSizeListArray;
+    #[cfg(feature = "zstd")]
+    use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::extension::ExtensionArrayExt;
     use vortex::array::assert_arrays_eq;
     use vortex::array::dtype::session::DTypeSession;
+    #[cfg(feature = "zstd")]
+    use vortex::array::proto::dtype as pb_dtype;
+    use vortex::array::proto::scalar as pb_scalar;
+    use vortex::array::scalar::ScalarValue;
     use vortex::array::stream::ArrayStreamExt;
+    #[cfg(feature = "zstd")]
+    use vortex::array::validity::Validity;
     use vortex::buffer::ByteBuffer;
     use vortex::buffer::ByteBufferMut;
     use vortex::dtype::DType;
@@ -25,9 +41,15 @@ mod tests {
     use vortex::editions::EditionSessionExt;
     use vortex::encodings::uuid::Uuid;
     use vortex::encodings::uuid::UuidMetadata;
+    #[cfg(feature = "zstd")]
+    use vortex::encodings::zstd::ZstdBuffers;
+    #[cfg(feature = "zstd")]
+    use vortex::encodings::zstd::editions::ZSTD_2026_02;
     use vortex::error::VortexResult;
     use vortex::file::OpenOptionsSessionExt;
     use vortex::file::WriteOptionsSessionExt;
+    #[cfg(feature = "zstd")]
+    use vortex::file::WriteStrategyBuilder;
     use vortex::session::VortexSession;
 
     // The develop writer at 4649816fc73f79c4b11bc62eda28e6c89f9e190a wrote this file.
@@ -74,6 +96,103 @@ mod tests {
             expected.storage_array().clone(),
         )?;
         assert_arrays_eq!(rows, expected, &mut reader.create_execution_ctx());
+
+        Ok(())
+    }
+
+    #[cfg(feature = "zstd")]
+    #[rstest]
+    #[case::non_nullable(false)]
+    #[case::nullable(true)]
+    #[tokio::test]
+    async fn legacy_zstd_buffers_uuid_reads_as_fixed_size_binary(
+        #[case] nullable: bool,
+    ) -> VortexResult<()> {
+        const FIRST_ROW: [u8; 16] = *b"0123456789abcdef";
+        const LAST_ROW: [u8; 16] = *b"fedcba9876543210";
+        let writer = VortexSession::default();
+        writer.register(DTypeSession::default());
+        writer.allow_unknown();
+        writer.enable_edition(ZSTD_2026_02)?;
+
+        let validity = if nullable {
+            Validity::from_iter([true, false])
+        } else {
+            Validity::NonNullable
+        };
+        let elements = PrimitiveArray::from_iter([FIRST_ROW, LAST_ROW].into_iter().flatten());
+        let list =
+            FixedSizeListArray::try_new(elements.into_array(), 16, validity, 2)?.into_array();
+        let storage = ZstdBuffers::compress(&list, 3, &writer)?.into_array();
+        let dtype =
+            ExtDType::try_with_vtable(Uuid, UuidMetadata::default(), list.dtype().nullability())?
+                .erased();
+        let legacy_dtype = DType::from_proto(
+            &pb_dtype::DType {
+                dtype_type: Some(pb_dtype::d_type::DtypeType::Extension(Box::new(
+                    pb_dtype::Extension {
+                        id: dtype.id().to_string(),
+                        storage_dtype: Some(Box::new(list.dtype().try_into()?)),
+                        metadata: Some(dtype.serialize_metadata()?),
+                    },
+                ))),
+            },
+            &writer,
+        )?;
+        let legacy = ExtensionArray::try_new(legacy_dtype.as_extension().clone(), storage)?;
+        let strategy = WriteStrategyBuilder::from_session(&writer)
+            .with_compressor(|array: &ArrayRef, _: &mut ExecutionCtx| Ok(array.clone()))
+            .build();
+        let mut bytes = ByteBufferMut::empty();
+        writer
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut bytes, legacy.into_array().to_array_stream())
+            .await?;
+
+        let reader = VortexSession::default();
+        let file = reader.open_options().open_buffer(bytes)?;
+        let rows = file.scan()?.into_array_stream()?.read_all().await?;
+        let expected_storage = if nullable {
+            FixedSizeBinaryArray::from_option_iter([Some(FIRST_ROW), None], 16)
+        } else {
+            FixedSizeBinaryArray::from_iter([FIRST_ROW, LAST_ROW], 16)
+        };
+        let expected = ExtensionArray::try_new(dtype, expected_storage.into_array())?;
+        assert_arrays_eq!(rows, expected, &mut reader.create_execution_ctx());
+
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_legacy_uuid_scalar_reports_both_decode_errors() -> VortexResult<()> {
+        let dtype =
+            ExtDType::try_with_vtable(Uuid, UuidMetadata::default(), Nullability::NonNullable)?;
+        let value = pb_scalar::ScalarValue {
+            kind: Some(pb_scalar::scalar_value::Kind::ListValue(
+                pb_scalar::ListValue {
+                    values: vec![
+                        pb_scalar::ScalarValue {
+                            kind: Some(pb_scalar::scalar_value::Kind::Int64Value(256)),
+                        };
+                        16
+                    ],
+                },
+            )),
+        };
+
+        let error = ScalarValue::from_proto(
+            &value,
+            &DType::Extension(dtype.erased()),
+            &VortexSession::default(),
+        )
+        .expect_err("256 does not fit in a legacy UUID byte")
+        .to_string();
+        assert!(
+            error.contains("expected a tuple-backed dtype for ListValue"),
+            "{error}"
+        );
+        assert!(error.contains("Int64 value 256 out of range"), "{error}");
 
         Ok(())
     }

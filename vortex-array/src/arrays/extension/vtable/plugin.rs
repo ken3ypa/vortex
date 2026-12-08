@@ -82,8 +82,15 @@ impl ArrayPlugin for Extension {
                     return Err(error);
                 };
 
-                let stored = children.get(0, &legacy.dtype, len).map_err(|_| error)?;
-                (legacy.upgrade_array)(stored, session)?
+                children
+                    .get(0, &legacy.dtype, len)
+                    .and_then(|stored| (legacy.upgrade_array)(stored, session))
+                    .map_err(|legacy_error| {
+                        legacy_error.with_context(format!(
+                            "Could not decode legacy storage for {}; current storage failed: {error}",
+                            ext_dtype.id()
+                        ))
+                    })?
             }
         };
 

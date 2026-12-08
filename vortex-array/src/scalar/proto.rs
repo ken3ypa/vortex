@@ -268,9 +268,13 @@ impl ScalarValue {
                     };
 
                     Self::from_proto(value, &legacy.dtype, session)
-                        .map_err(|_| error)?
-                        .map(legacy.upgrade_scalar)
-                        .transpose()
+                        .and_then(|value| value.map(legacy.upgrade_scalar).transpose())
+                        .map_err(|legacy_error| {
+                            legacy_error.with_context(format!(
+                                "Could not decode legacy scalar storage for {}; current storage failed: {error}",
+                                ext.id()
+                            ))
+                        })
                 }
             };
         }
