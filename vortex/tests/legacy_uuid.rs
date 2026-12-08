@@ -8,12 +8,11 @@
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "zstd")]
+    use std::sync::Arc;
+
+    #[cfg(feature = "zstd")]
     use rstest::rstest;
     use vortex::VortexSessionDefault;
-    #[cfg(feature = "zstd")]
-    use vortex::array::ArrayRef;
-    #[cfg(feature = "zstd")]
-    use vortex::array::ExecutionCtx;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ExtensionArray;
@@ -49,7 +48,7 @@ mod tests {
     use vortex::file::OpenOptionsSessionExt;
     use vortex::file::WriteOptionsSessionExt;
     #[cfg(feature = "zstd")]
-    use vortex::file::WriteStrategyBuilder;
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex::session::VortexSession;
 
     // The develop writer at 4649816fc73f79c4b11bc62eda28e6c89f9e190a wrote this file.
@@ -140,13 +139,13 @@ mod tests {
             &writer,
         )?;
         let legacy = ExtensionArray::try_new(legacy_dtype.as_extension().clone(), storage)?;
-        let strategy = WriteStrategyBuilder::from_session(&writer)
-            .with_compressor(|array: &ArrayRef, _: &mut ExecutionCtx| Ok(array.clone()))
-            .build();
+
+        // Keep the Zstd wrapper intact and omit statistics that could already reject the dtype.
         let mut bytes = ByteBufferMut::empty();
         writer
             .write_options()
-            .with_strategy(strategy)
+            .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+            .with_file_statistics(vec![])
             .write(&mut bytes, legacy.into_array().to_array_stream())
             .await?;
 
