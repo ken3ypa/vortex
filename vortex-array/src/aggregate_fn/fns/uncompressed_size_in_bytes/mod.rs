@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Measures the storage size of arrays in uncompressed form.
-//!
-//! The aggregate counts payload and validity storage. Encodings with sufficient metadata can
-//! report the size without decoding the array.
-
 mod bool;
+mod decimal;
 mod extension;
 mod fixed_size_list;
 mod list_view;
 mod null;
+mod primitive;
 mod struct_;
 mod union;
 mod varbinview;
@@ -18,10 +15,12 @@ mod varbinview;
 use std::mem::size_of;
 
 use bool::bool_uncompressed_size_in_bytes;
+use decimal::decimal_uncompressed_size_in_bytes;
 use extension::extension_uncompressed_size_in_bytes;
 use fixed_size_list::fixed_size_list_uncompressed_size_in_bytes;
 use list_view::list_view_uncompressed_size_in_bytes;
 use null::null_uncompressed_size_in_bytes;
+use primitive::primitive_uncompressed_size_in_bytes;
 use struct_::struct_uncompressed_size_in_bytes;
 use union::union_uncompressed_size_in_bytes;
 use varbinview::varbinview_uncompressed_size_in_bytes;
@@ -48,10 +47,7 @@ use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::ListView;
-use crate::arrays::decimal::DecimalArrayExt;
-use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::arrays::map::MapArraySlotsExt;
-use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::varbinview::BinaryView;
 use crate::dtype::DType;
 use crate::dtype::Nullability::NonNullable;
@@ -231,18 +227,8 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
     match canonical {
         Canonical::Null(array) => Ok(null_uncompressed_size_in_bytes(array)),
         Canonical::Bool(array) => bool_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Primitive(array) => fixed_width_uncompressed_size_in_bytes(
-            array.len(),
-            array.ptype().byte_width(),
-            array.as_ref().validity()?.execute_mask(array.len(), ctx)?,
-            "primitive",
-        ),
-        Canonical::Decimal(array) => fixed_width_uncompressed_size_in_bytes(
-            array.len(),
-            array.decimal_dtype().canonical_values_type().byte_width(),
-            array.as_ref().validity()?.execute_mask(array.len(), ctx)?,
-            "decimal",
-        ),
+        Canonical::Primitive(array) => primitive_uncompressed_size_in_bytes(array, ctx),
+        Canonical::Decimal(array) => decimal_uncompressed_size_in_bytes(array, ctx),
         Canonical::VarBinView(array) => varbinview_uncompressed_size_in_bytes(array, ctx),
         Canonical::List(array) => list_view_uncompressed_size_in_bytes(array, ctx),
         Canonical::Map(array) => list_view_uncompressed_size_in_bytes(
@@ -253,12 +239,9 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
         Canonical::Struct(array) => struct_uncompressed_size_in_bytes(array, ctx),
         Canonical::Union(array) => union_uncompressed_size_in_bytes(array, ctx),
         Canonical::Extension(array) => extension_uncompressed_size_in_bytes(array, ctx),
-        Canonical::FixedSizeBinary(array) => fixed_width_uncompressed_size_in_bytes(
-            array.len(),
-            array.byte_width() as usize,
-            array.validity()?.execute_mask(array.len(), ctx)?,
-            "fixed-size binary",
-        ),
+        Canonical::FixedSizeBinary(_) => {
+            vortex_bail!("UncompressedSizeInBytes is not supported for FixedSizeBinary arrays yet")
+        }
         Canonical::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")
         }
@@ -270,9 +253,7 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<u64> {
     let value_size = match array.dtype() {
-        DType::FixedSizeBinary(width, _) => {
-            checked_len_mul(array.len(), *width as usize, "fixed-size binary")?
-        }
+        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Null => return Ok(0),
         DType::Bool(_) => packed_bit_buffer_size_in_bytes(array.len())?,
         DType::Primitive(ptype, _) => {
@@ -305,10 +286,9 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
         }
     };
 
-    add_validity_size(
-        value_size,
-        array.validity()?.execute_mask(array.len(), ctx)?,
-    )
+    value_size
+        .checked_add(constant_validity_size(array, ctx)?)
+        .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
 }
 
 fn constant_varbinview_value_size(len: usize, scalar_len: Option<usize>) -> VortexResult<u64> {
@@ -327,19 +307,12 @@ fn constant_varbinview_value_size(len: usize, scalar_len: Option<usize>) -> Vort
         .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
 }
 
-fn fixed_width_uncompressed_size_in_bytes(
-    len: usize,
-    byte_width: usize,
-    validity: Mask,
-    name: &str,
+fn constant_validity_size(
+    array: ArrayView<'_, Constant>,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<u64> {
-    add_validity_size(checked_len_mul(len, byte_width, name)?, validity)
-}
-
-fn add_validity_size(value_size: u64, validity: Mask) -> VortexResult<u64> {
-    value_size
-        .checked_add(validity_uncompressed_size_in_bytes(validity)?)
-        .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
+    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
+    validity_uncompressed_size_in_bytes(validity)
 }
 
 fn checked_len_mul(len: usize, width: usize, name: &str) -> VortexResult<u64> {
@@ -354,13 +327,13 @@ fn checked_len_mul(len: usize, width: usize, name: &str) -> VortexResult<u64> {
 
 fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
     match dtype {
+        DType::FixedSizeBinary(..) => false,
         DType::Null
         | DType::Bool(_)
         | DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::FixedSizeBinary(..) => true,
+        | DType::Binary(_) => true,
         DType::List(element_dtype, _) | DType::FixedSizeList(element_dtype, ..) => {
             supports_uncompressed_size_in_bytes(element_dtype)
         }

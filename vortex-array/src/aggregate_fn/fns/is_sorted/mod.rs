@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Sortedness aggregates, with nulls ordered before valid values.
-//!
-//! The aggregate checks order within batches and at the boundary between adjacent batches.
-
 mod bool;
 mod decimal;
-mod fixed_size_binary;
 mod fixed_size_list;
 mod primitive;
 mod varbin;
@@ -15,19 +10,16 @@ mod varbin;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::ops::Range;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use self::bool::check_bool_sorted;
 use self::decimal::check_decimal_sorted;
-use self::fixed_size_binary::check_fixed_size_binary_sorted;
-use self::fixed_size_list::check_fixed_size_list_sorted;
+use self::fixed_size_list::check_fixed_size_bytes_sorted;
 use self::primitive::check_primitive_sorted;
 use self::varbin::check_varbinview_sorted;
 use crate::ArrayRef;
@@ -68,17 +60,18 @@ impl Display for IsSortedOptions {
 
 /// Compute whether an array is sorted in non-decreasing order.
 ///
-/// Nulls sort before valid values. Empty arrays and arrays of length 1 are sorted.
+/// Returns `true` for empty arrays and arrays of length 1.
 /// Returns `false` for struct, list, and fixed-size list arrays, except fixed-size lists of
-/// non-nullable `u8`. Those lists and fixed-size binary arrays are ordered lexicographically by
-/// unsigned byte.
+/// non-nullable `u8`, which are ordered by byte.
 pub fn is_sorted(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     is_sorted_impl(array, false, ctx)
 }
 
 /// Compute whether an array is strictly sorted in increasing order (no duplicates).
 ///
-/// Uses the same ordering and dtype rules as [`is_sorted`].
+/// Returns `true` for empty arrays and arrays of length 1.
+/// Returns `false` for struct, list, and fixed-size list arrays, except fixed-size lists of
+/// non-nullable `u8`, which are ordered by byte.
 pub fn is_strict_sorted(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     is_sorted_impl(array, true, ctx)
 }
@@ -278,6 +271,7 @@ impl AggregateFnVTable for IsSorted {
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         match input_dtype {
+            DType::FixedSizeBinary(..) => None,
             DType::FixedSizeList(..) if is_fixed_size_bytes(input_dtype) => {
                 Some(DType::Bool(Nullability::NonNullable))
             }
@@ -293,13 +287,13 @@ impl AggregateFnVTable for IsSorted {
             | DType::Primitive(..)
             | DType::Decimal(..)
             | DType::Utf8(_)
-            | DType::Binary(_)
-            | DType::FixedSizeBinary(..) => Some(DType::Bool(Nullability::NonNullable)),
+            | DType::Binary(_) => Some(DType::Bool(Nullability::NonNullable)),
         }
     }
 
     fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         match input_dtype {
+            DType::FixedSizeBinary(..) => None,
             DType::FixedSizeList(..) if is_fixed_size_bytes(input_dtype) => {
                 Some(make_is_sorted_partial_dtype(input_dtype))
             }
@@ -315,8 +309,7 @@ impl AggregateFnVTable for IsSorted {
             | DType::Primitive(..)
             | DType::Decimal(..)
             | DType::Utf8(_)
-            | DType::Binary(_)
-            | DType::FixedSizeBinary(..) => Some(make_is_sorted_partial_dtype(input_dtype)),
+            | DType::Binary(_) => Some(make_is_sorted_partial_dtype(input_dtype)),
         }
     }
 
@@ -547,11 +540,8 @@ impl AggregateFnVTable for IsSorted {
                         check_varbinview_sorted(v, args.options.strict, ctx)?
                     }
                     Canonical::Decimal(d) => check_decimal_sorted(d, args.options.strict, ctx)?,
-                    Canonical::FixedSizeBinary(f) => {
-                        check_fixed_size_binary_sorted(f, args.options.strict, ctx)?
-                    }
                     Canonical::FixedSizeList(f) => {
-                        check_fixed_size_list_sorted(f, args.options.strict, ctx)?
+                        check_fixed_size_bytes_sorted(f, args.options.strict, ctx)?
                     }
                     Canonical::Null(_) => !args.options.strict,
                     // Struct, List, other FixedSizeLists and Extension should have been filtered
@@ -620,24 +610,6 @@ where
     T: Iterator + ?Sized,
     T::Item: PartialOrd,
 {
-}
-
-fn byte_rows_sorted<'a, I: Iterator<Item = &'a [u8]>>(
-    rows: impl FnOnce(Range<usize>) -> I,
-    validity: &Mask,
-    strict: bool,
-) -> bool {
-    let nulls = validity.false_count();
-    if (strict && nulls > 1) || validity.first().is_some_and(|first| first != nulls) {
-        return false;
-    }
-
-    let values = rows(nulls..validity.len());
-    if strict {
-        values.is_strict_sorted()
-    } else {
-        values.is_sorted()
-    }
 }
 
 #[cfg(test)]
