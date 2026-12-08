@@ -5,18 +5,14 @@
 //!
 //! Vortex and the canonical Arrow UUID extension both store UUIDs as `FixedSizeBinary(16)`.
 
-use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
-use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::extension::ExtensionType;
 use arrow_schema::extension::Uuid as ArrowUuid;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::arrays::ExtensionArray;
-use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_arrow::ArrowExport;
@@ -26,13 +22,9 @@ use vortex_arrow::ArrowImport;
 use vortex_arrow::ArrowMetadataPolicy;
 use vortex_arrow::ArrowSession;
 use vortex_arrow::ExecuteArrowExt;
-use vortex_arrow::level_validity;
-use vortex_buffer::Alignment;
-use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_err;
 use vortex_session::registry::CachedId;
 use vortex_session::registry::Id;
 
@@ -109,7 +101,7 @@ impl ArrowExtVTable for Uuid {
         array: ArrowArrayRef,
         _field: &Field,
         ext_dtype: &ExtDType<Self>,
-        _session: &ArrowSession,
+        session: &ArrowSession,
     ) -> VortexResult<ArrowImport> {
         vortex_ensure!(
             matches!(
@@ -120,20 +112,9 @@ impl ArrowExtVTable for Uuid {
             array.data_type()
         );
 
-        let array = array.as_fixed_size_binary();
-        let len = array.len();
-        let byte_len = len
-            .checked_mul(array.value_size())
-            .ok_or_else(|| vortex_err!("UUID storage length overflows for {len} rows"))?;
-        let values = array.values().slice_with_length(0, byte_len);
-        let bytes = ByteBuffer::from_arrow_buffer(values, Alignment::none());
+        let uuid = session.from_arrow_storage(array, &ext_dtype.clone().erased())?;
 
-        // A null struct row can hide a non-nullable UUID field. Retain its underlying bytes.
-        let validity = level_validity(array.nulls(), ext_dtype.storage_dtype().is_nullable())?;
-        let storage = FixedSizeBinaryArray::try_new(bytes, UUID_WIDTH, validity, len)?;
-        let uuid = ExtensionArray::try_new(ext_dtype.clone().erased(), storage.into_array())?;
-
-        Ok(ArrowImport::Imported(uuid.into_array()))
+        Ok(ArrowImport::Imported(uuid))
     }
 }
 
@@ -141,6 +122,7 @@ impl ArrowExtVTable for Uuid {
 mod tests {
     use std::sync::Arc;
 
+    use arrow_array::Array;
     use arrow_array::DictionaryArray;
     use arrow_array::FixedSizeBinaryArray;
     use arrow_array::FixedSizeListArray;
@@ -150,6 +132,7 @@ mod tests {
     use arrow_array::RecordBatchIterator;
     use arrow_array::StructArray as ArrowStructArray;
     use arrow_array::UInt8Array;
+    use arrow_array::cast::AsArray;
     use arrow_array::ffi_stream;
     use arrow_array::new_null_array;
     use arrow_array::types::Int32Type;
@@ -164,6 +147,7 @@ mod tests {
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use rstest::rstest;
     use uuid::Version;
+    use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::FixedSizeBinaryArray as VortexFixedSizeBinaryArray;
@@ -179,6 +163,7 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowArrayStreamAdapter;
     use vortex_arrow::ArrowSessionExt;
+    use vortex_buffer::ByteBuffer;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -450,7 +435,36 @@ mod tests {
     }
 
     #[test]
-    fn test_import_non_nullable_uuid_field_under_null_struct_row() -> VortexResult<()> {
+    fn non_nullable_arrow_and_vortex_uuid_fields_fill_null_slots() -> VortexResult<()> {
+        let vortex_session = uuid_session();
+        let arrow = vortex_session.arrow();
+        let arrow_field =
+            Field::new("id", DataType::FixedSizeBinary(16), false).with_extension_type(ArrowUuid);
+        let dtype = uuid_dtype(false);
+        let vortex_field = arrow.to_arrow_storage_field("id", dtype.as_extension())?;
+        let array: ArrowArrayRef = Arc::new(FixedSizeBinaryArray::try_new(
+            16,
+            ArrowBuffer::from_iter([[1u8; 16], [7u8; 16]].into_iter().flatten()),
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+
+        let expected = expected_uuids([[1u8; 16], [0u8; 16]])?;
+        let mut ctx = vortex_session.create_execution_ctx();
+        let canonical = arrow.from_arrow_array(Arc::clone(&array), &arrow_field)?;
+        let vortex = arrow.from_arrow_array(array, &vortex_field)?;
+        assert_arrays_eq!(canonical, expected, &mut ctx);
+        assert_arrays_eq!(vortex, expected, &mut ctx);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::valid_child(false, [7u8; 16])]
+    #[case::null_child(true, [0u8; 16])]
+    fn non_nullable_uuid_field_under_null_struct_row(
+        #[case] child_has_null: bool,
+        #[case] last_row: [u8; 16],
+    ) -> VortexResult<()> {
         let vortex_session = uuid_session();
         let field =
             Field::new("id", DataType::FixedSizeBinary(16), false).with_extension_type(ArrowUuid);
@@ -459,12 +473,12 @@ mod tests {
         let uuids = FixedSizeBinaryArray::try_new(
             16,
             ArrowBuffer::from_iter(bytes.into_iter().flatten()),
-            Some(nulls.clone()),
+            child_has_null.then(|| nulls.clone()),
         )?;
         let rows =
             ArrowStructArray::try_new(vec![field].into(), vec![Arc::new(uuids)], Some(nulls))?;
 
-        let expected = expected_uuids(bytes)?;
+        let expected = expected_uuids([[1u8; 16], last_row])?;
         let imported = vortex_session
             .arrow()
             .from_arrow_array(Arc::new(rows), true)?;
