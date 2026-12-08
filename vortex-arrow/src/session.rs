@@ -942,8 +942,8 @@ impl ArrowSession {
     /// A run-end encoded array applies the requested nullability to its run values.
     ///
     /// An ordered dictionary of strings imports as `vortex.enum`, using the dictionary values as
-    /// variants. A non-nullable import fills null keys with code zero and requires a variant if
-    /// there are any keys.
+    /// variants. A non-nullable import requires at least one variant and fills null keys with code
+    /// zero.
     ///
     /// # Errors
     ///

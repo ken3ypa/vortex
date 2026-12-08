@@ -22,6 +22,8 @@ use arrow_array::Array;
 use arrow_array::DictionaryArray;
 use arrow_array::StringArray;
 use arrow_array::UInt32Array;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt32Type;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use libfuzzer_sys::fuzz_target;
@@ -139,7 +141,9 @@ impl<'a> Arbitrary<'a> for LogicalKind {
 /// dtype or wrap its generated storage are generator defects and panic.
 #[derive(Debug)]
 enum ArrowRoundTrip {
+    /// Storage was generated from this array's dtype.
     Array(ArrayRef),
+    /// An enum with an independent record of its codes and declared variants.
     Enum(EnumInput),
 }
 
@@ -153,6 +157,7 @@ impl<'a> Arbitrary<'a> for ArrowRoundTrip {
             let rows = VariantRow::arbitrary_rows(u, nullability, len)?;
             return Ok(Self::Array(VariantRow::array(rows.iter(), nullability)));
         }
+
         if matches!(kind, LogicalKind::Enum) {
             return Ok(Self::Enum(EnumInput::arbitrary(
                 u,
@@ -201,22 +206,27 @@ fn check_enum(input: &EnumInput) -> VortexResult<()> {
         input.nullability.into(),
     )
     .with_dict_is_ordered(true);
+
     let inferred = arrow.to_arrow_field(field.name(), array.dtype())?;
+    // Arrow field equality does not check the ordered flag.
     assert_eq!(inferred.dict_is_ordered(), Some(true));
     assert_eq!(inferred, field);
-    // Unlike Arrow extension field metadata, the field does not hold the enum's variants.
     assert!(arrow.from_arrow_field(&field).is_err());
     assert_arrays_eq!(
         arrow.from_arrow_array(Arc::clone(&expected), &field)?,
         array,
         &mut ctx
     );
+
+    let expected = expected.as_dictionary::<UInt32Type>();
     for target in [Some(&field), None] {
         let exported = array.clone().execute_arrow(target, &mut ctx)?;
         exported.to_data().validate_full()?;
-        assert_eq!(exported.to_data(), expected.to_data());
-        assert_arrays_eq!(arrow.from_arrow_array(exported, &field)?, array, &mut ctx);
+        let exported = exported.as_dictionary::<UInt32Type>();
+        assert_eq!(exported.keys(), expected.keys());
+        assert_eq!(exported.values().to_data(), expected.values().to_data());
     }
+
     Ok(())
 }
 

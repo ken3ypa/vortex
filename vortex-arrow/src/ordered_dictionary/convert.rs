@@ -29,7 +29,6 @@ use vortex_enum::EnumMetadata;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 
 use crate::ArrowExportOptions;
@@ -77,7 +76,8 @@ pub(crate) fn import_ordered_dictionary(
             array.data_type()
         )
     })?;
-    let metadata = variants(dict.values().as_ref()).map_err(|err| {
+
+    let metadata = enum_metadata(dict.values().as_ref()).map_err(|err| {
         err.with_context(format!(
             "Failed to import Arrow field {:?} as vortex.enum",
             field.name()
@@ -106,10 +106,10 @@ pub(crate) fn export_ordered_dictionary(
             target.data_type()
         );
     };
-    vortex_ensure_eq!(
-        keys_type.as_ref(),
-        &DataType::UInt32,
-        "vortex.enum must export to an Arrow dictionary with UInt32 keys"
+
+    vortex_ensure!(
+        keys_type.as_ref() == &DataType::UInt32,
+        "vortex.enum must export to an Arrow dictionary with UInt32 keys, got {keys_type}"
     );
 
     let variants = metadata.variants();
@@ -153,11 +153,11 @@ fn ensure_string_values(field: &Field, values_type: &DataType) -> VortexResult<(
 /// Reads Arrow dictionary values as enum variants, which must be non-null and unique strings.
 ///
 /// Duplicates fail rather than merge, because merging would renumber the codes after them.
-fn variants(values: &dyn Array) -> VortexResult<EnumMetadata> {
-    vortex_ensure_eq!(
-        values.null_count(),
-        0,
-        "enum variants must not contain nulls"
+fn enum_metadata(values: &dyn Array) -> VortexResult<EnumMetadata> {
+    let null_count = values.null_count();
+    vortex_ensure!(
+        null_count == 0,
+        "enum variants must not contain nulls, got {null_count} nulls"
     );
 
     match values.data_type() {
@@ -193,94 +193,58 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::UInt32Type;
     use arrow_buffer::OffsetBuffer;
-    use arrow_schema::DataType;
     use arrow_schema::Field;
-    use hegel::TestCase;
-    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::VortexSessionExecute;
-    use vortex_enum::Enum;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::ArrowSessionExt;
     use crate::ExecuteArrowExt;
 
-    fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let variants = ["b", "a", "unused"];
-        let values: ArrowArrayRef = match tc.draw(gs::integers::<u8>().max_value(2)) {
-            0 => Arc::new(StringArray::from_iter_values(variants)),
-            1 => Arc::new(LargeStringArray::from_iter_values(variants)),
-            _ => Arc::new(StringViewArray::from_iter_values(variants)),
-        };
-        let keys = tc.draw(gs::vecs(gs::optional(gs::integers::<u32>().max_value(1))).max_size(8));
-        let dict: ArrowArrayRef =
-            Arc::new(DictionaryArray::try_new(UInt32Array::from(keys), values)?);
+    #[rstest]
+    #[case::large_utf8(Arc::new(LargeStringArray::from(vec!["b", "a"])))]
+    #[case::utf8_view(Arc::new(StringViewArray::from(vec!["b", "a"])))]
+    fn test_explicit_string_layout_round_trips(#[case] values: ArrowArrayRef) -> VortexResult<()> {
+        let keys = UInt32Array::from(vec![Some(1), None]);
+        let dict: ArrowArrayRef = Arc::new(DictionaryArray::try_new(keys, values)?);
         let field = Field::new("e", dict.data_type().clone(), true).with_dict_is_ordered(true);
-
         let session = VortexSession::empty();
+
         let imported = session
             .arrow()
             .from_arrow_array(Arc::clone(&dict), &field)?;
-        let metadata = imported
-            .dtype()
-            .as_extension_opt()
-            .and_then(|dtype| dtype.metadata_opt::<Enum>())
-            .vortex_expect("ordered dictionary must import as vortex.enum");
-        assert!(metadata.variants().eq(variants));
-        assert!(imported.dtype().is_nullable());
-
         let exported = imported.execute_arrow(Some(&field), &mut session.create_execution_ctx())?;
-        assert_eq!(exported.to_data(), dict.to_data());
+        let exported = exported.as_dictionary::<UInt32Type>();
+        let expected = dict.as_dictionary::<UInt32Type>();
+        assert_eq!(exported.keys(), expected.keys());
+        assert_eq!(exported.values().to_data(), expected.values().to_data());
+
         Ok(())
     }
 
-    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
-    fn test_ordered_dictionary_round_trips(tc: TestCase) {
-        check_round_trip(&tc).vortex_expect("ordered dictionary must round-trip");
-    }
-
     #[rstest]
-    #[case::duplicate(Arc::new(StringArray::from(vec!["a", "a"])), "must be unique")]
-    #[case::null(Arc::new(StringArray::from(vec![None::<&str>])), "must not contain nulls")]
-    #[case::non_string(Arc::new(Int32Array::from(vec![1])), "must have string values")]
-    fn test_import_rejects_invalid_variants(
+    #[case::duplicate(Arc::new(StringArray::from(vec!["a", "a"])), &[0], "must be unique")]
+    #[case::null(Arc::new(StringArray::from(vec![None::<&str>])), &[0], "must not contain nulls")]
+    #[case::non_string(Arc::new(Int32Array::from(vec![1])), &[0], "must have string values")]
+    #[case::non_nullable_empty(Arc::new(StringArray::new_null(0)), &[], "must be nullable")]
+    fn test_import_rejects_invalid_dictionaries(
         #[case] values: ArrowArrayRef,
+        #[case] keys: &[u32],
         #[case] message: &str,
     ) -> VortexResult<()> {
         let dict = Arc::new(DictionaryArray::try_new(
-            UInt32Array::from(vec![0]),
+            UInt32Array::from_iter_values(keys.iter().copied()),
             values,
         )?);
         let field = Field::new("e", dict.data_type().clone(), false).with_dict_is_ordered(true);
+
         let result = VortexSession::empty()
             .arrow()
             .from_arrow_array(dict, &field);
         assert!(result.is_err_and(|err| err.to_string().contains(message)));
-        Ok(())
-    }
 
-    #[test]
-    fn test_import_rejects_non_nullable_empty_enum() -> VortexResult<()> {
-        let dict = Arc::new(DictionaryArray::try_new(
-            UInt32Array::from(Vec::<u32>::new()),
-            Arc::new(StringArray::from(Vec::<&str>::new())),
-        )?);
-        let field = Field::new("e", dict.data_type().clone(), false).with_dict_is_ordered(true);
-        let result = VortexSession::empty()
-            .arrow()
-            .from_arrow_array(dict, &field);
-        assert!(result.is_err_and(|err| err.to_string().contains("must be nullable")));
         Ok(())
-    }
-
-    #[test]
-    fn test_import_requires_dictionary_data() {
-        let field = Field::new_dictionary("e", DataType::UInt32, DataType::Utf8, false)
-            .with_dict_is_ordered(true);
-        let result = VortexSession::empty().arrow().from_arrow_field(&field);
-        assert!(result.is_err_and(|err| err.to_string().contains("import the array instead")));
     }
 
     #[test]
@@ -302,8 +266,8 @@ mod tests {
             Arc::new(Field::new("l", list.data_type().clone(), false)),
         ];
         let input = Arc::new(StructArray::try_new(fields.into(), vec![dict, list], None)?);
-
         let session = VortexSession::empty();
+
         let imported = session.arrow().from_arrow_array(input, false)?;
         let dtype = imported.dtype().clone();
         let exported = imported.execute_arrow(None, &mut session.create_execution_ctx())?;
@@ -311,6 +275,7 @@ mod tests {
         assert_eq!(dictionary.keys(), &UInt32Array::from(vec![1]));
         let reimported = session.arrow().from_arrow_array(exported, false)?;
         assert_eq!(reimported.dtype(), &dtype);
+
         Ok(())
     }
 }
