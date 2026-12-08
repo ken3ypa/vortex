@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::session::ArraySessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
@@ -112,6 +113,7 @@ impl ArrayPlugin for ZstdBuffers {
         };
         data.validate()?;
 
+        let needs_legacy_validity = metadata.inner_child_count.is_none() && dtype.is_nullable();
         match metadata.inner_child_count {
             Some(inner_child_count) => {
                 data.inner_child_count = usize::try_from(inner_child_count)?;
@@ -119,7 +121,7 @@ impl ArrayPlugin for ZstdBuffers {
             }
             // Arrays written before the validity was lifted out of the wrapped array only hold
             // its children, so rebuild it once here to find its validity.
-            None if dtype.is_nullable() => {
+            None if needs_legacy_validity => {
                 let legacy = Array::try_from_parts(ArrayParts::new(
                     self.clone(),
                     dtype.clone(),
@@ -134,13 +136,25 @@ impl ArrayPlugin for ZstdBuffers {
             None => {}
         }
 
-        Ok(Array::try_from_parts(ArrayParts::new(
+        let array = Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),
             len,
             data,
             slots.into(),
-        ))?
-        .into_array())
+        ))?;
+
+        // Bufferless encodings can validate the supplied dtype without decompressing anything.
+        if !needs_legacy_validity
+            && array.data().compressed_buffers.is_empty()
+            && session
+                .arrays()
+                .registry()
+                .contains_key(&array.data().inner_encoding_id)
+        {
+            ZstdBuffers::build_inner(&array, &[], session)?;
+        }
+
+        Ok(array.into_array())
     }
 }
