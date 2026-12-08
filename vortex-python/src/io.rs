@@ -575,12 +575,14 @@ fn write_inner<'py>(
     Ok(())
 }
 
-/// Validated write input whose stream ownership is deferred until the output writer is open.
+/// Write input with a known dtype. Prefer to leave Python readers unconsumed until the writer
+/// opens, unless an ordered dictionary needs its first batch to resolve the dtype.
 enum WriteInput<'py> {
     PyIter(Bound<'py, PyArrayIterator>),
     Array(ArrayRef),
     Arrow(Bound<'py, PyAny>, DType),
-    Iter(Box<dyn ArrayIterator + Send>),
+    /// The Arrow stream was already imported to resolve the dictionary variants.
+    ImportedArrow(Box<dyn ArrayIterator + Send>),
 }
 
 impl<'py> WriteInput<'py> {
@@ -601,9 +603,11 @@ impl<'py> WriteInput<'py> {
             let schema_obj = ob.getattr(intern!(py, "schema"))?;
             let schema = Schema::from_pyarrow(&schema_obj.as_borrowed())?;
             if schema_has_ordered_dictionary(&schema) {
-                // Resolve the ordered dictionary's variants before opening the destination.
-                return Ok(Self::Iter(arrow_stream_to_iterator(&ob.as_borrowed())?));
+                return Ok(Self::ImportedArrow(arrow_stream_to_iterator(
+                    &ob.as_borrowed(),
+                )?));
             }
+
             let dtype = session()
                 .arrow()
                 .from_arrow_schema(&schema)
@@ -622,7 +626,7 @@ impl<'py> WriteInput<'py> {
             Self::PyIter(py_iter) => py_iter.get().dtype(),
             Self::Array(array) => array.dtype(),
             Self::Arrow(_, dtype) => dtype,
-            Self::Iter(iter) => iter.dtype(),
+            Self::ImportedArrow(iter) => iter.dtype(),
         }
     }
 
@@ -641,7 +645,7 @@ impl<'py> WriteInput<'py> {
             }
             Self::Array(array) => Ok(Box::new(array.to_array_iterator())),
             Self::Arrow(ob, _) => arrow_stream_to_iterator(&ob.as_borrowed()),
-            Self::Iter(iter) => Ok(iter),
+            Self::ImportedArrow(iter) => Ok(iter),
         }
     }
 }

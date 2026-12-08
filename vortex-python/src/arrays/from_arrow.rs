@@ -37,77 +37,78 @@ use crate::arrow::array_data_and_field_from_pyarrow;
 use crate::classes::array_class;
 use crate::classes::chunked_array_class;
 use crate::classes::table_class;
-use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::session::session;
 
 /// Convert an Arrow object to a Vortex array.
 pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArrayRef> {
     let py = obj.py();
-    let pa_array = array_class(py)?;
-    let chunked_array = chunked_array_class(py)?;
-    let table = table_class(py)?;
 
-    if obj.is_instance(pa_array)? {
+    if obj.is_instance(array_class(py)?)? {
         let (data, field) = array_data_and_field_from_pyarrow(obj)?;
-        let arrow_array = make_array(data);
-        let field = field.with_nullable(arrow_array.is_nullable());
-        let enc_array = session().arrow().from_arrow_array(arrow_array, &field)?;
-        Ok(PyArrayRef::from(enc_array))
-    } else if obj.is_instance(chunked_array)? {
-        let chunks: Vec<Bound<PyAny>> = obj.getattr(intern!(py, "chunks"))?.extract()?;
-        let arrow_chunks = chunks
-            .iter()
-            .map(|a| {
-                array_data_and_field_from_pyarrow(&a.as_borrowed())
-                    .map(|(data, _)| make_array(data))
-                    .map_err(PyVortexError::from)
-            })
-            .collect::<PyVortexResult<Vec<_>>>()?;
-        // One nullability for the whole array so every chunk shares a dtype.
-        let is_nullable = arrow_chunks.iter().any(|a| a.is_nullable());
-        let arrow_type = obj.getattr(intern!(py, "type"))?;
-        let field = Field::from_pyarrow(&arrow_type.as_borrowed())?.with_nullable(is_nullable);
-        let declared = (!has_ordered_dictionary(&field))
-            .then(|| session().arrow().from_arrow_field(&field))
-            .transpose()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let (dtype, encoded_chunks) = with_chunk_dtype(
-            declared,
-            arrow_chunks
-                .into_iter()
-                .map(|arrow_array| session().arrow().from_arrow_array(arrow_array, &field)),
-            || {
-                Err(
-                    PyValueError::new_err("Cannot import an ordered dictionary without any chunks")
-                        .into(),
-                )
-            },
-        )?;
-        let encoded_chunks = encoded_chunks.map(|chunk| chunk.map_err(PyVortexError::from));
-        let expected_nchunks = encoded_chunks.size_hint().0;
-        let array = encoded_chunks.process_results(|chunks| {
-            // SAFETY: the iterator validates each converted chunk against the declared dtype.
-            unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype.clone(), expected_nchunks) }
-        })?;
-        Ok(PyArrayRef::from(array.into_array()))
-    } else if obj.is_instance(table)? {
-        let array_stream = RecordBatchStreamReader::from_pyarrow(&obj.as_borrowed())?;
-        let (dtype, encoded_chunks) = import_record_batches(array_stream)?;
-        let expected_nchunks = encoded_chunks.size_hint().0;
-        let array = encoded_chunks.process_results(|chunks| {
-            // SAFETY: the iterator validates each converted batch against the stream's dtype.
-            unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype.clone(), expected_nchunks) }
-        })?;
-        Ok(PyArrayRef::from(array.into_array()))
-    } else {
-        Err(PyValueError::new_err("Cannot convert object to Vortex array").into())
+        let array = make_array(data);
+        let field = field.with_nullable(array.is_nullable());
+        let array = session().arrow().from_arrow_array(array, &field)?;
+
+        return Ok(PyArrayRef::from(array));
     }
+
+    if obj.is_instance(chunked_array_class(py)?)? {
+        return import_chunked_array(obj);
+    }
+
+    if obj.is_instance(table_class(py)?)? {
+        let stream = RecordBatchStreamReader::from_pyarrow(obj)?;
+        let (dtype, chunks) = import_record_batches(stream)?;
+        let expected_nchunks = chunks.size_hint().0;
+        let array = chunks.process_results(|chunks| {
+            // SAFETY: import_record_batches verifies that every converted batch has dtype.
+            unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype, expected_nchunks) }
+        })?;
+
+        return Ok(PyArrayRef::from(array.into_array()));
+    }
+
+    Err(PyValueError::new_err("Cannot convert object to Vortex array").into())
 }
 
-/// Imports a stream of Arrow record batches, returning the dtype of the imported batches.
-///
-/// See [`with_chunk_dtype`] for streams whose schema has an ordered dictionary.
+fn import_chunked_array(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArrayRef> {
+    let py = obj.py();
+    let chunks: Vec<Bound<PyAny>> = obj.getattr(intern!(py, "chunks"))?.extract()?;
+    let arrow_chunks = chunks
+        .iter()
+        .map(|chunk| {
+            array_data_and_field_from_pyarrow(&chunk.as_borrowed())
+                .map(|(data, _)| make_array(data))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
+    // Use a single nullability so every chunk imports with the same dtype.
+    let is_nullable = arrow_chunks.iter().any(|chunk| chunk.is_nullable());
+    let arrow_type = obj.getattr(intern!(py, "type"))?;
+    let field = Field::from_pyarrow(&arrow_type.as_borrowed())?.with_nullable(is_nullable);
+    let declared = (!has_ordered_dictionary(&field))
+        .then(|| session().arrow().from_arrow_field(&field))
+        .transpose()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let chunks = arrow_chunks
+        .into_iter()
+        .map(|array| session().arrow().from_arrow_array(array, &field));
+    let (dtype, chunks) = with_chunk_dtype(declared, chunks, || {
+        Err(PyValueError::new_err("Cannot import an ordered dictionary without any chunks").into())
+    })?;
+
+    let expected_nchunks = chunks.size_hint().0;
+    let array = chunks.process_results(|chunks| {
+        // SAFETY: with_chunk_dtype verifies that every converted chunk has dtype.
+        unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype, expected_nchunks) }
+    })?;
+
+    Ok(PyArrayRef::from(array.into_array()))
+}
+
+/// Imports a stream of Arrow record batches and resolves its Vortex dtype. Ordered dictionaries
+/// take their variants from the first batch, or from Polars metadata if the stream has no batches.
 pub(crate) fn import_record_batches(
     stream: RecordBatchStreamReader,
 ) -> PyVortexResult<(
@@ -140,12 +141,12 @@ fn dtype_from_empty_polars_stream(schema: &SchemaRef) -> PyVortexResult<DType> {
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let batch = RecordBatch::try_new(Arc::clone(schema), columns).map_err(VortexError::from)?;
     let empty = session().arrow().from_arrow_record_batch(batch, schema)?;
+
     Ok(empty.dtype().clone())
 }
 
 /// Synthesizes the missing dictionary values so the normal Arrow importer can recover the dtype.
 fn empty_array_with_enum_values(field: &Field) -> VortexResult<ArrowArrayData> {
-    let data = ArrowArrayData::new_empty(field.data_type());
     let children = match field.data_type() {
         DataType::Dictionary(_, values_type) if field.dict_is_ordered() == Some(true) => {
             vec![polars_dictionary_values(field, values_type)?]
@@ -168,9 +169,13 @@ fn empty_array_with_enum_values(field: &Field) -> VortexResult<ArrowArrayData> {
             ArrowArrayData::new_empty(ends.data_type()),
             empty_array_with_enum_values(values)?,
         ],
-        _ => return Ok(data),
+        data_type => return Ok(ArrowArrayData::new_empty(data_type)),
     };
-    Ok(data.into_builder().child_data(children).build()?)
+
+    Ok(ArrowArrayData::new_empty(field.data_type())
+        .into_builder()
+        .child_data(children)
+        .build()?)
 }
 
 fn polars_dictionary_values(field: &Field, values_type: &DataType) -> VortexResult<ArrowArrayData> {
@@ -184,10 +189,11 @@ fn polars_dictionary_values(field: &Field, values_type: &DataType) -> VortexResu
                 field.name()
             )
         })?;
-    // Polars prefixes each variant with its UTF-8 byte length followed by a semicolon.
     let invalid_metadata =
         || vortex_err!("Invalid _PL_ENUM_VALUES2 metadata for '{}'", field.name());
     let mut variants = Vec::new();
+
+    // Polars prefixes each variant with its UTF-8 byte length followed by a semicolon.
     while !encoded.is_empty() {
         let (len, values) = encoded.split_once(';').ok_or_else(invalid_metadata)?;
         let len = len.parse::<usize>().map_err(|_| invalid_metadata())?;
@@ -202,6 +208,7 @@ fn polars_dictionary_values(field: &Field, values_type: &DataType) -> VortexResu
         DataType::Utf8View => StringViewArray::from(variants).into_data(),
         _ => vortex_bail!("_PL_ENUM_VALUES2 requires string dictionary values, got {values_type}"),
     };
+
     Ok(data)
 }
 
@@ -246,12 +253,12 @@ fn with_chunk_dtype(
     mut chunks: impl Iterator<Item = VortexResult<ArrayRef>>,
     empty_dtype: impl FnOnce() -> PyVortexResult<DType>,
 ) -> PyVortexResult<(DType, impl Iterator<Item = VortexResult<ArrayRef>>)> {
-    let (dtype, first) = match declared {
-        Some(dtype) => (dtype, None),
-        None => match chunks.next().transpose()? {
-            Some(first) => (first.dtype().clone(), Some(first)),
-            None => (empty_dtype()?, None),
-        },
+    let (dtype, first) = if let Some(dtype) = declared {
+        (dtype, None)
+    } else if let Some(first) = chunks.next().transpose()? {
+        (first.dtype().clone(), Some(first))
+    } else {
+        (empty_dtype()?, None)
     };
 
     let expected = dtype.clone();

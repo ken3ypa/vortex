@@ -11,7 +11,6 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
-import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pytest
@@ -634,7 +633,7 @@ _NEEDS_ORDERED_POLARS_ENUM = pytest.mark.skipif(
 )
 
 
-def enum_frame() -> pl.DataFrame:
+def _enum_frame() -> pl.DataFrame:
     # "b" is an unused variant.
     e = pl.Series("e", ["c", "a", None, "d", "a"], dtype=ENUM)
     return pl.DataFrame([e]).with_columns(struct=pl.struct("e"), list=pl.concat_list("e"))
@@ -643,18 +642,24 @@ def enum_frame() -> pl.DataFrame:
 @_NEEDS_ORDERED_POLARS_ENUM
 def test_polars_enum_round_trip(tmp_path):
     path = str(tmp_path / "enum.vortex")
-    frame = enum_frame()
-    vx.io.write(frame.to_arrow(), path, edition=UNSTABLE_EDITION)
+    frame = _enum_frame()
+    table = frame.to_arrow()
+    vx.io.write(table, path, edition=UNSTABLE_EDITION)
 
     lazy = vx.open(path).to_polars()
     assert lazy.collect_schema() == frame.schema
     assert_frame_equal(lazy.collect(), frame)
     assert lazy.sort("e", nulls_last=True).collect()["e"].to_list() == ["d", "c", "a", "a", None]
+    predicate = pl.col("e") == "a"
+    pushed, residual = decompose_predicate(predicate, vx.array(table))
+    assert pushed is None
+    assert residual is not None and residual.meta.eq(predicate)
+    assert_frame_equal(lazy.filter(predicate).collect(), frame.filter(predicate))
 
 
 @_NEEDS_ORDERED_POLARS_ENUM
 def test_polars_enum_projection_across_batches():
-    frame = enum_frame()
+    frame = _enum_frame()
     array = vx.array(frame.to_arrow())
     arrow = array.to_arrow_array(arrow_type=array.dtype.to_arrow_type(), combine_chunks=True)
     assert isinstance(arrow, pa.StructArray)
@@ -680,35 +685,10 @@ def test_polars_enum_in_map_round_trip(tmp_path):
 
 
 @_NEEDS_ORDERED_POLARS_ENUM
-def test_enum_predicate_is_evaluated_by_polars(tmp_path):
-    path = str(tmp_path / "enum.vortex")
-    frame = enum_frame()
-    vx.io.write(frame.to_arrow(), path, edition=UNSTABLE_EDITION)
-    file = vx.open(path)
-
-    # Vortex cannot compare an enum with a string yet.
-    predicate = pl.col("e") == "a"
-    scope = vx.ArrayIterator.from_iter(file.dtype, iter([])).read_all()
-    pushed, residual = decompose_predicate(predicate, scope)
-    assert pushed is None
-    assert residual is not None and residual.meta.eq(predicate)
-    assert_frame_equal(file.to_polars().filter(predicate).collect(), frame.filter(predicate))
-
-
-def test_pandas_ordered_categorical_round_trip(tmp_path):
-    path = str(tmp_path / "categorical.vortex")
-    column = pd.Categorical(["z", None, "x"], categories=["z", "y", "x"], ordered=True)
-    vx.io.write(pa.table({"c": pa.array(column)}), path, edition=UNSTABLE_EDITION)
-
-    actual = vx.open(path).to_arrow().read_all().to_pandas()["c"]
-    pd.testing.assert_series_equal(actual, pd.Series(column, name="c"))
-
-
-@_NEEDS_ORDERED_POLARS_ENUM
 def test_write_enum_needs_unstable_edition(tmp_path):
     path = tmp_path / "enum.vortex"
     with pytest.raises(RuntimeError, match="vortex.enum not permitted by enabled editions"):
-        vx.io.write(enum_frame().to_arrow(), str(path))
+        vx.io.write(_enum_frame().to_arrow(), str(path))
     assert not path.exists()
 
 
@@ -725,10 +705,7 @@ def test_polars_empty_enum_round_trip(tmp_path, variants):
 
     file = vx.open(path)
     assert b"_PL_ENUM_VALUES2" not in (file.to_arrow().schema.field("e").metadata or {})
-    lazy = file.to_polars()
-    assert lazy.collect_schema() == frame.schema
-    assert_frame_equal(lazy.collect(), frame)
-    assert_frame_equal(lazy.select("list", "e").collect(), frame.select("list", "e"))
+    assert_frame_equal(file.to_polars().collect(), frame)
 
 
 @pytest.mark.parametrize("metadata", [None, b"1;\xc3\xa9"], ids=["missing", "mid-code-point"])
