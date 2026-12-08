@@ -46,7 +46,12 @@ fn from_arrow_array(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArrayRef>
     let (data, field) = array_data_with_field_from_pyarrow(obj)?;
     let array = make_array(data);
     let field = field.with_nullable(array.is_nullable());
-    let array = session().arrow().from_arrow_array(array, &field)?;
+    let arrow = session().arrow();
+    arrow
+        .from_arrow_field(&field)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+    let array = arrow.from_arrow_array(array, &field)?;
 
     Ok(PyArrayRef::from(array))
 }
