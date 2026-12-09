@@ -25,8 +25,11 @@ use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::listview::ListViewRebuildMode;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builders::PrimitiveBuilder;
+use crate::builtins::ArrayBuiltins;
+use crate::dtype::DType;
 use crate::dtype::IntegerPType;
 use crate::dtype::Nullability;
+use crate::dtype::PType;
 use crate::match_each_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
 
@@ -123,10 +126,27 @@ pub fn list_from_list_view(
     let zctl_array = list_view.rebuild(ListViewRebuildMode::MakeExact, ctx)?;
     debug_assert!(zctl_array.is_zero_copy_to_list());
 
-    let list_offsets = match_each_integer_ptype!(zctl_array.offsets().dtype().as_ptype(), |O| {
-        // SAFETY: We just made the array zero-copyable to `ListArray`, so the safety contract is
-        // upheld.
-        unsafe { build_list_offsets_from_list_view::<O>(&zctl_array, ctx) }
+    let len = zctl_array.len();
+    let final_offset = if len != 0 {
+        zctl_array.offset_at(len - 1, ctx) + zctl_array.size_at(len - 1, ctx)
+    } else {
+        0
+    };
+
+    let source_ptype = zctl_array.offsets().dtype().as_ptype();
+    let target_ptype = widen_offset_ptype(source_ptype, final_offset);
+    let offsets = if target_ptype != source_ptype {
+        zctl_array
+            .offsets()
+            .cast(DType::Primitive(target_ptype, Nullability::NonNullable))?
+    } else {
+        zctl_array.offsets().clone()
+    };
+
+    let list_offsets = match_each_integer_ptype!(target_ptype, |O| {
+        // SAFETY: We just made the array zero-copyable to `ListArray` and widened the offset type
+        // to hold `final_offset`, so the safety contract is upheld.
+        unsafe { build_list_offsets_from_list_view::<O>(offsets, final_offset, ctx) }
     });
 
     // SAFETY: Because the shape of the `ListViewArray` is zero-copyable to a `ListArray`, we
@@ -141,30 +161,66 @@ pub fn list_from_list_view(
     })
 }
 
+/// Returns the narrowest integer `PType` at least as wide as `ptype` that can represent
+/// `final_offset`, preserving signedness when possible.
+fn widen_offset_ptype(ptype: PType, final_offset: usize) -> PType {
+    let fits = match ptype {
+        PType::U8 => u8::try_from(final_offset).is_ok(),
+        PType::U16 => u16::try_from(final_offset).is_ok(),
+        PType::U32 => u32::try_from(final_offset).is_ok(),
+        PType::U64 => u64::try_from(final_offset).is_ok(),
+        PType::I8 => i8::try_from(final_offset).is_ok(),
+        PType::I16 => i16::try_from(final_offset).is_ok(),
+        PType::I32 => i32::try_from(final_offset).is_ok(),
+        PType::I64 => i64::try_from(final_offset).is_ok(),
+        _ => unreachable!("ListView offsets must have an integer ptype"),
+    };
+    if fits {
+        return ptype;
+    }
+
+    if ptype.is_signed_int() {
+        if i16::try_from(final_offset).is_ok() {
+            PType::I16
+        } else if i32::try_from(final_offset).is_ok() {
+            PType::I32
+        } else if i64::try_from(final_offset).is_ok() {
+            PType::I64
+        } else {
+            PType::U64
+        }
+    } else if u16::try_from(final_offset).is_ok() {
+        PType::U16
+    } else if u32::try_from(final_offset).is_ok() {
+        PType::U32
+    } else {
+        PType::U64
+    }
+}
+
 // TODO(connor)[ListView]: We can optimize this by always keeping extra memory in `ListViewArray`
 // offsets for an `n+1`th offset.
 /// Builds a `ListArray` offsets array from a `ListViewArray` by constructing `n + 1` offsets.
 ///
-/// The last offset is computed as `last_offset + last_size`, and is zero for an empty array.
+/// The last offset is `final_offset`, which is zero for an empty array.
 ///
 /// # Safety
 ///
-/// The `ListViewArray` must have offsets that are sorted, and every size must be equal to the gap
-/// between `offset[i]` and `offset[i + 1]`.
+/// `offsets` must be sorted, match `O`, and `final_offset` must fit in `O` and be `>=` the last
+/// offset in `offsets`.
 unsafe fn build_list_offsets_from_list_view<O: IntegerPType>(
-    list_view: &ListViewArray,
+    offsets: ArrayRef,
+    final_offset: usize,
     ctx: &mut ExecutionCtx,
 ) -> ArrayRef {
-    let len = list_view.len();
+    let len = offsets.len();
     let mut offsets_builder =
         PrimitiveBuilder::<O>::with_capacity_in(Nullability::NonNullable, len + 1, ctx.allocator());
 
     // Create uninit range for direct memory access.
     let mut offsets_range = offsets_builder.uninit_range(len + 1);
 
-    let offsets = list_view
-        .offsets()
-        .clone()
+    let offsets = offsets
         .execute::<PrimitiveArray>(ctx)
         .vortex_expect("list view offsets must be primitive after rebuild");
     let offsets_slice = offsets.as_slice::<O>();
@@ -173,19 +229,8 @@ unsafe fn build_list_offsets_from_list_view<O: IntegerPType>(
     // Copy the existing n offsets.
     offsets_range.copy_from_slice(0, offsets_slice);
 
-    // Append the final offset (last offset + last size).
-    let final_offset = if len != 0 {
-        let last_offset = offsets_slice[len - 1];
-
-        let last_size = list_view.size_at(len - 1, ctx);
-        let last_size =
-            O::from_usize(last_size).vortex_expect("size somehow did not fit into offsets");
-
-        last_offset + last_size
-    } else {
-        O::zero()
-    };
-
+    let final_offset =
+        O::from_usize(final_offset).vortex_expect("final offset fits in widened offset type");
     offsets_range.set_value(len, final_offset);
 
     // SAFETY: We have initialized all values in the range.
@@ -851,6 +896,24 @@ mod tests {
 
         let list_array = list_from_list_view(list_view, &mut SESSION.create_execution_ctx())?;
         assert_eq!(list_array.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_listview_to_list_widens_overflowing_final_offset() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_iter(0i32..300).into_array();
+        // Offsets fit in u8 (0, 200), but the final list offset (200 + 100 = 300) overflows u8.
+        let offsets = buffer![0u8, 200u8].into_array();
+        let sizes = buffer![200u16, 100u16].into_array();
+        let list_view =
+            ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut ctx)?;
+        // SAFETY: offsets [0, 200] with sizes [200, 100] contiguously cover 0..300.
+        let list_view = unsafe { list_view.with_zero_copy_to_list(true) };
+
+        let list_array = list_from_list_view(list_view.clone(), &mut ctx)?;
+        assert_eq!(list_array.offsets().dtype().as_ptype(), super::PType::U16);
+        assert_arrays_eq!(list_array, list_view, &mut ctx);
         Ok(())
     }
 }
