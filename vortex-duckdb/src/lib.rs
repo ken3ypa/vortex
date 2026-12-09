@@ -12,6 +12,8 @@ use std::sync::atomic::Ordering;
 
 use vortex::VortexSessionDefault;
 use vortex::cloud::Registry;
+use vortex::editions::CORE_2026_08_3;
+use vortex::editions::EditionSessionExt;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::io::runtime::BlockingRuntime;
@@ -54,11 +56,16 @@ pub mod _benchmarking {
 static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
 /// Process-wide registry, so repeated scans against the same bucket share one client.
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
-static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+static SESSION: LazyLock<VortexSession> = LazyLock::new(new_session);
+
+fn new_session() -> VortexSession {
     let session = VortexSession::default().with_handle(RUNTIME.handle());
+    session
+        .enable_edition(CORE_2026_08_3)
+        .vortex_expect("DuckDB-supported draft core edition is registered");
     vortex_spatial::initialize(&session);
     session
-});
+}
 
 /// Whether scans run on the planner-driven V2 executor. Set `VORTEX_SCAN_V2=1` to enable it.
 static SCAN_V2: LazyLock<AtomicBool> =

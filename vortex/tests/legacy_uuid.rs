@@ -36,8 +36,8 @@ mod tests {
     use vortex::dtype::DType;
     use vortex::dtype::Nullability;
     use vortex::dtype::extension::ExtDType;
-    use vortex::editions::CORE_2026_08_3;
     use vortex::editions::EditionSessionExt;
+    use vortex::editions::UNSTABLE;
     use vortex::encodings::uuid::Uuid;
     use vortex::encodings::uuid::UuidMetadata;
     #[cfg(feature = "zstd")]
@@ -77,6 +77,7 @@ mod tests {
         let rows = file.scan()?.into_array_stream()?.read_all().await?;
         assert_arrays_eq!(rows, expected, &mut session.create_execution_ctx());
 
+        session.enable_edition(UNSTABLE)?;
         let mut rewritten = ByteBufferMut::empty();
         session
             .write_options()
@@ -197,9 +198,8 @@ mod tests {
     }
 
     #[test]
-    fn frozen_core_rejects_the_new_uuid_storage_dtype() -> VortexResult<()> {
+    fn default_core_rejects_the_new_uuid_storage_dtype() -> VortexResult<()> {
         let session = VortexSession::default();
-        session.enable_edition(CORE_2026_08_3)?;
         let dtype =
             ExtDType::try_with_vtable(Uuid, UuidMetadata::default(), Nullability::Nullable)?;
 

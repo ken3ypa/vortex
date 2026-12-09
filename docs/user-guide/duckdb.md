@@ -46,6 +46,12 @@ files by default, so if Vortex extension wasn't loaded prior to `COPY`,
 you can use `COPY ... TO 'output.vortex' (FORMAT vortex)` syntax instead which
 will fail if Vortex is not loaded.
 
+Writing UUID columns requires the unstable edition. Opt in for that `COPY`:
+
+```sql
+COPY (SELECT * FROM my_table) TO 'output.vortex' (FORMAT vortex, EDITION 'unstable2026.10.0');
+```
+
 ## Temporal types
 
 ### Infinity sentinels

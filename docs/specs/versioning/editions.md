@@ -72,20 +72,17 @@ freezes, its members can change or be removed. Except for `UNSTABLE`, Vortex-mai
 formats are expected to remain compatible unless a defect blocks promotion into `core`, while
 independent plugin projects state their own policy.
 
-### `core2026.12.0`
-
-- `array`: `vortex.fixed_size_binary`
-
-New UUID files use this edition or another enabled edition that permits FixedSizeBinary. Readers
-still accept the FixedSizeList storage used by earlier UUID files.
-
 ### `unstable`
 
 `UNSTABLE` is a draft edition that never freezes. It holds formats whose contracts are still
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
+- `array`: `vortex.fixed_size_binary`
 - `dtype`: `vortex.duration`, `vortex.enum`
+
+Enable `unstable2026.10.0` to write UUIDs with FixedSizeBinary storage. Reading UUIDs, including
+older files with FixedSizeList storage, does not require this opt-in.
 
 ### `preview2026.08.0`
 

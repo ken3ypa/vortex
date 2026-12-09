@@ -70,6 +70,8 @@ use vortex::buffer::Buffer;
 use vortex::buffer::buffer;
 use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDType;
+use vortex::editions::EditionSessionExt;
+use vortex::editions::UNSTABLE;
 use vortex::expr::Expression;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
@@ -919,6 +921,7 @@ async fn arrow_uuid_extension_roundtrip() -> anyhow::Result<()> {
 
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
+    session.enable_edition(UNSTABLE)?;
 
     let mut uuid_field = Field::new("id", DataType::FixedSizeBinary(16), false);
     uuid_field.try_with_extension_type(Uuid)?;
@@ -985,6 +988,7 @@ async fn arrow_uuid_extension_roundtrip_nested_struct() -> anyhow::Result<()> {
 
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
+    session.enable_edition(UNSTABLE)?;
 
     let mut inner_uuid_field = Field::new("id", DataType::FixedSizeBinary(16), false);
     inner_uuid_field.try_with_extension_type(Uuid)?;
